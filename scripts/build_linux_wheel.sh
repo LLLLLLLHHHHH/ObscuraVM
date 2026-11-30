@@ -19,6 +19,10 @@ MIRROR=https://pypi.tuna.tsinghua.edu.cn/simple
 say() { printf '\n[%s] %s\n' "$1" "$2"; }
 
 say 1/6 "检测工具链"
+if ! command -v cargo >/dev/null 2>&1 && [ -f "${HOME}/.cargo/env" ]; then
+    # shellcheck disable=SC1091
+    . "${HOME}/.cargo/env"
+fi
 command -v cargo >/dev/null || { echo "需要 Rust：https://rustup.rs"; exit 1; }
 GLIBC=$(ldd --version | head -1 | grep -oE '[0-9]+\.[0-9]+$')
 echo "cargo $(cargo --version | awk '{print $2}')  glibc ${GLIBC}"

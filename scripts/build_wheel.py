@@ -58,11 +58,21 @@ def platform_tag() -> str:
     return "any"
 
 
+def _version() -> str:
+    import re
+
+    text = (SDK / "pyproject.toml").read_text(encoding="utf-8")
+    return re.search(r'(?m)^version = "([^"]+)"', text).group(1)
+
+
 def build_wheel() -> Path:
     print("[3/4] python -m build --wheel")
     DIST.mkdir(exist_ok=True)
-    for old in DIST.glob("*.whl"):
-        old.unlink()
+    # 只删本平台、本版本的旧 wheel：dist/ 里可能还有别的平台的产物
+    version = _version()
+    for old in DIST.glob(f"obscuravm-{version}-py3-none-*"):
+        if platform_tag() in old.name:
+            old.unlink()
     subprocess.run(
         [sys.executable, "-m", "build", "--wheel", "--outdir", str(DIST), str(SDK)],
         cwd=ROOT,
