@@ -42,8 +42,8 @@ pip install obscuravm
 
 wheel 里自带预编译原生库，**不需要 Rust，也不需要编译器**。
 
-> 目前 PyPI 上只有 **Windows** wheel（没有 sdist）。Linux/macOS 请在本机构建：
-> `python scripts/build_wheel.py` 会产出对应平台的 wheel。
+> PyPI 上提供 **Windows** 与 **Linux (x86_64)** wheel；Linux 版把原生库静态链接了 musl，
+> 不依赖宿主 glibc。macOS 需要在本机构建（`python scripts/build_wheel.py`）。
 > 各平台 wheel 也可由 `.github/workflows/wheels.yml` 在 runner 上批量构建。
 
 ```python

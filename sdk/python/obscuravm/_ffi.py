@@ -17,7 +17,13 @@ OBSCURA_E_REFUSED = -2
 OBSCURA_E_IO = -3
 OBSCURA_ABI_VERSION = 1
 
-_LIB_NAMES = ("obscuravm.dll", "libobscuravm.so", "libobscuravm.dylib")
+# 按平台只认对应的库名：包里若混入别的平台二进制，不能被误加载
+if sys.platform == "win32":
+    _LIB_NAMES = ("obscuravm.dll",)
+elif sys.platform == "darwin":
+    _LIB_NAMES = ("libobscuravm.dylib",)
+else:
+    _LIB_NAMES = ("libobscuravm.so",)
 
 
 class ObscuraError(ctypes.Structure):

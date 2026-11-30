@@ -46,8 +46,9 @@ pip install obscuravm
 
 The wheel bundles the prebuilt native library, so **no Rust and no compiler** are needed.
 
-> Right now only the **Windows** wheel is on PyPI (no sdist). On Linux/macOS build it
-> locally with `python scripts/build_wheel.py`; per-platform wheels can also be produced
+> PyPI carries **Windows** and **Linux (x86_64)** wheels; the Linux one links the native
+> library statically against musl, so it does not depend on the host glibc. macOS needs a
+> local build (`python scripts/build_wheel.py`). Per-platform wheels can also be produced
 > by `.github/workflows/wheels.yml` on the matching runners.
 
 ```python
