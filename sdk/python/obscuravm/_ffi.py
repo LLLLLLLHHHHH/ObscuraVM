@@ -288,7 +288,11 @@ def _load() -> ctypes.CDLL:
         lib.obscuravm_error_free.argtypes = [ctypes.POINTER(ObscuraError)]
         return lib
     raise ImportError(
-        "obscuravm native library not found; tried:\n  " + "\n  ".join(tried)
+        "obscuravm native library not found; tried:\n  "
+        + "\n  ".join(tried)
+        + "\n\nwheel 自带预编译库，正常情况下不会走到这里。若你是从 sdist 或源码安装：\n"
+        "  1) 需要 Rust 1.75+；\n"
+        "  2) 运行 python scripts/build_wheel.py 生成带库的 wheel，再 pip install 它。"
     )
 
 
