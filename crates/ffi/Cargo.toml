@@ -1,0 +1,16 @@
+[package]
+name = "obscuravm-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "C ABI: the single contract shared by every language SDK"
+
+[lib]
+name = "obscuravm"
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+obscuravm-core.workspace = true
+
+[build-dependencies]
+cbindgen = "0.27"

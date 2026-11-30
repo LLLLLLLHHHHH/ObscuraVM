@@ -1,0 +1,8 @@
+[package]
+name = "obscuravm-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Engine core: image, isa, flow, solve, rewrite"
+
+[dependencies]

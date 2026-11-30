@@ -1,0 +1,36 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "obscuravm"
+version = "0.1.0"
+description = "ARM64 deobfuscation engine (native core bundled, no toolchain needed)"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "GPL-3.0-only"
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Rust",
+  "Topic :: Security",
+  "Operating System :: Microsoft :: Windows",
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: MacOS",
+]
+
+[project.scripts]
+obscuravm = "obscuravm.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["obscuravm"]
+# 包内带预编译原生库：用 artifacts 绕过 VCS 忽略，确保它进 wheel
+artifacts = [
+  "obscuravm/_lib/*.dll",
+  "obscuravm/_lib/*.so",
+  "obscuravm/_lib/*.dylib",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
