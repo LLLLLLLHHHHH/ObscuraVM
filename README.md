@@ -1,38 +1,20 @@
 # ObscuraVM
 
-ARM64 混淆对抗引擎。**Rust 核心 + C ABI + 按语言分发的 SDK。**
+ARM64 混淆对抗引擎：把被打散、被扁平化的控制流还原回可读形态。
+
+Rust 核心 + C ABI + 多语言 SDK。处理对象是**加固过的 AArch64 ELF**（Android 上常见）——
+段表被破坏、控制流被扁平化、函数被切成碎片重排。
 
 [English](README.en.md)
 
-处理对象：Section Header 已被破坏的加固 AArch64 ELF——所有结构信息只从 program header 取。
+## 能做什么
 
-## 两条策略
-
-| 策略 | 做什么 | 适用 |
-| --- | --- | --- |
-| `deobf` | 解出间接跳转的真实目标，**就地**把 `BR` 改写成 `B` | 控制流扁平化（CFF）派发器 |
-| `unsplit` | 把被拆碎的函数切片**搬进新段**，重建连续布局 | 函数切片 / 共用尾块 |
-
-两者互不依赖，可分别使用。
-
-## 状态
-
-| 能力 | 结果 |
+| 策略 | 效果 |
 | --- | --- |
-| ELF 结构（段表 / 重定位 / BSS） | 与独立基准一致 |
-| 指令解码 | 整段语料逐字一致 |
-| 扫描与分类 | 与参考实现**集合级完全一致** |
-| 间接跳转求解 | 3,570 个（`--deep`），**共享部分 100% 命中、零错解** |
-| 就地补丁 | 端到端可用，补丁与参考实现逐条一致 |
-| 搬块重建 | 产物与参考实现**逐字节相同** |
+| `deobf` | 把间接跳转 `br xN` 还原成直接跳转 `b target`，恢复控制流 |
+| `unsplit` | 把被拆碎的函数切片搬回连续布局，让反汇编器/反编译器重新识别出函数 |
 
-## 能力边界
-
-有 92 个间接跳转的目标依赖运行期数据（函数入参、线程指针、查表结果），静态不可确定。
-引擎**显式拒绝**而不是猜测：产物里这些 `BR` 保持原样，报告里逐个带原因。
-
-代价说明：猜一个值能把这 92 个"补上"，但猜错会写出错误的跳转——漏解比错解安全。
-判定过程与复现命令见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#已知边界)。
+两者互不依赖，产物都是**新文件**，原文件不动。
 
 ## 安装
 
@@ -40,56 +22,68 @@ ARM64 混淆对抗引擎。**Rust 核心 + C ABI + 按语言分发的 SDK。**
 pip install obscuravm
 ```
 
-wheel 里自带预编译原生库，**不需要 Rust，也不需要编译器**。
+wheel 自带预编译原生库，**不需要 Rust，也不需要编译器**。
 
-> PyPI 上提供 **Windows** 与 **Linux (x86_64)** wheel；Linux 版把原生库静态链接了 musl，
-> 不依赖宿主 glibc。macOS 需要在本机构建（`python scripts/build_wheel.py`）。
-> 各平台 wheel 也可由 `.github/workflows/wheels.yml` 在 runner 上批量构建。
+| 平台 | 状态 |
+| --- | --- |
+| Windows x86_64 | ✅ |
+| Linux x86_64 | ✅（glibc ≥ 2.34） |
+| macOS | 需本机构建，见[从源码构建](#从源码构建) |
+
+## 上手
 
 ```python
 import obscuravm
+
+with obscuravm.open("target.so") as img:
+    print(img.entry, img.segments, img.bss)
+
+    patched = obscuravm.deobf(img)      # 就地补丁：BR → B
+    rebuilt = obscuravm.unsplit(img)    # 搬块重建
+
+open("target.deobf.so", "wb").write(patched.data)
+open("target.new.so", "wb").write(rebuilt.data)
 ```
 
-装完即有 `obscuravm` 命令（见下）。
-
-## 从源码构建（开发用）
-
-需要 Rust 1.75+ 与 Python 3.11+。
+命令行等价：
 
 ```bash
-python scripts/build_wheel.py     # 编译原生库 → 打进 wheel → dist/*.whl
-pip install dist/*.whl
+obscuravm deobf   target.so -o target.deobf.so
+obscuravm unsplit target.so -o target.new.so
 ```
 
-`scripts/build_wheel.py` 会先 `cargo build --release`，把原生库放进包内，
-再打成带平台标签的 wheel（`py3-none-win_amd64` 之类）——这样用户侧无需构建。
+## 先确认它对你的样本有没有用
 
-只想本地跑测试的话：
+拿到一个不认识的样本，别急着跑修补，先看两件事：
 
 ```bash
-cargo build --release
-cd sdk/python && pip install -e .
+obscuravm triage   target.so    # 这是什么容器？内容是不是密文？
+obscuravm diagnose target.so    # 跳转解出了多少？没解出的卡在哪？
 ```
 
-Windows 上若默认 toolchain 是 GNU：
+`triage` 的输出（真实样本）：
 
-```powershell
-$env:RUSTUP_TOOLCHAIN = 'stable-x86_64-pc-windows-msvc'
+```
+container   : elf
+size        : 2985052
+entropy     : 7.255
+verdict     : static-ok
+segments    : 9
+exec bytes  : 1723232
+relocations : 5265
+section hdr : ok
 ```
 
-`include/obscuravm.h` 是 C 契约，由 cbindgen 在构建时从实现重新生成（已入库，便于直接审阅）。
+加密的自定义容器长这样，`verdict` 会直接告诉你走不通静态管线：
 
-## 命令行
-
-```bash
-obscuravm info    target.so                    # 段表 / 入口 / BSS / 重定位
-obscuravm scan    target.so --policy recall    # 序言 / 尾跳 / 分类计数
-obscuravm deobf   target.so -o target.out.so   # 就地补丁
-obscuravm unsplit target.so -o target.new.so   # 搬块重建
-obscuravm diagnose target.so                   # 未解站点的成因分布
+```
+container   : custom
+size        : 28736
+entropy     : 7.993
+verdict     : custom-container
 ```
 
-换一个样本时,**先跑 `diagnose`**:
+`diagnose` 逐项说明未解站点的成因：
 
 ```
 br sites    : 815
@@ -97,19 +91,21 @@ resolved    : 0 (0.0%)
 unresolved  : 815
 stops       :
   value_unknown        815
-br values   :
-  entry_register       1
-  unknown              814
 ```
 
-它直接回答"是引擎还没实现,还是这些值根本不在二进制里"。
+这条输出的意思是：815 个间接跳转的目标在静态层面不可确定（值不在二进制里），
+**不是引擎漏了指令**。这种情况改用动态方式取镜像，见下一节。
 
-`deobf --deep` 对未解出的站点用更大预算重试：覆盖从 98.4% 提到 99.3%，
-代价是耗时约 5 倍（3 MB 库：34 s → 194 s）。
+## 什么时候它帮不上忙
+
+- **目标依赖运行期数据**：`br xN` 里的 `xN` 来自函数入参、线程指针或查表结果。
+  静态无法确定，引擎**显式拒绝**而不是猜——猜错会写出错误的跳转，比漏解危险。
+- **静态文件是密文**：壳在运行期才解密 `.text`。这时要先把内存 dump 出来，见下一节。
+- **字符串/常量加密**：本引擎只还原控制流，不处理数据解密。
 
 ## 内存镜像（应对壳）
 
-壳在运行期才解密 `.text`，静态文件里是密文。把解密后的内存 dump 出来、给出原地址，就能直接分析：
+壳解密后的代码只存在于内存里。把那段内存 dump 出来、给出它的原地址，其余分析完全一样：
 
 ```bash
 obscuravm scan dump.bin --base 0x7f00000000
@@ -119,8 +115,8 @@ obscuravm scan dump.bin --base 0x7f00000000
 img = obscuravm.open("dump.bin", base=0x7f00000000)
 ```
 
-整段按 R|X 映射。**dump 里混有数据区时必须用区间文件**，否则数据区里"长得像 BR"
-的字会被算成站点，结果对不上：
+这样整段按可读可执行映射。**dump 里混有数据区时必须改用区间文件**，否则数据区里
+"长得像 BR" 的字会被当成代码，结果对不上：
 
 ```bash
 obscuravm scan dump.bin --regions mem.regions
@@ -138,25 +134,52 @@ img = obscuravm.open_dump("dump.bin", "mem.regions")
 0x1000    0x7f00001000    0x800   rw
 ```
 
-## Python 用法
+## 命令一览
 
-```python
-import obscuravm
-
-with obscuravm.open("target.so") as img:
-    print(img.entry, img.bss, img.segments)
-    print(img.offset_of(0x1000), img.read(0, 4))
-
-    patched = obscuravm.deobf(img)          # -> DeobfResult(data, stats)
-    rebuilt = obscuravm.unsplit(img)        # -> UnsplitResult(data, stats)
-
-open("target.out.so", "wb").write(patched.data)
-open("target.new.so", "wb").write(rebuilt.data)
+```bash
+obscuravm triage   target.so                  # 容器 / 熵 / ELF 结构
+obscuravm info     target.so                  # 段表 / 入口 / BSS / 重定位
+obscuravm scan     target.so --policy recall  # 序言 / 尾跳 / 分类计数
+obscuravm diagnose target.so [--deep]         # 未解站点的成因分布
+obscuravm deobf    target.so -o out.so [--deep]
+obscuravm unsplit  target.so -o new.so
 ```
 
-SDK 通过 `OBSCURAVM_LIB` 或 `target/release/` 找到动态库；找不到时抛 `ImportError`。
+注意两个口径不同，不要混：`scan` 数的是**尾跳边**（同一个函数的多个切片可能指向同一处），
+`diagnose` / `deobf` 数的是**经检测确认的间接跳转站点**，后者才是求解的分母。
+同一个样本上两个数字通常是「尾跳边 11,844 / 跳转站点 5,489」这种关系。
 
-## C
+`--deep` 用更大的搜索预算重试未解站点：覆盖率提升有限，耗时约为默认的 5 倍。
+是否值得看 `diagnose` 的结果——如果成因是 `value_unknown`，加深预算也救不回来。
+
+## 从源码构建
+
+需要 Rust 1.75+ 与 Python 3.11+。
+
+```bash
+python scripts/build_wheel.py     # 编译原生库 → 打进 wheel → dist/*.whl
+pip install dist/*.whl
+```
+
+Linux 上另有 `scripts/build_linux_wheel.sh`，按 `.so` 实际需要的 GLIBC 符号版本
+打 `manylinux_*` 标签，并核对符号版本。
+
+只跑测试的话：
+
+```bash
+cargo build --release
+cd sdk/python && pip install -e .
+```
+
+Windows 上若默认 toolchain 是 GNU：
+
+```powershell
+$env:RUSTUP_TOOLCHAIN = 'stable-x86_64-pc-windows-msvc'
+```
+
+## C 接口
+
+`include/obscuravm.h` 是唯一的契约，由 cbindgen 在构建时从实现生成（已入库便于审阅）。
 
 ```c
 #include "obscuravm.h"
@@ -171,19 +194,21 @@ if (obscuravm_open("target.so", &img, &err) != OBSCURA_OK) {
 
 ObscuraPlan *plan = NULL;
 ObscuraPlanStats stats;
-obscuravm_deobf_plan(img, 0, &plan, &stats, &err);
-
-uint32_t need = 0;
-obscuravm_deobf_apply(plan, img, NULL, 0, &need, &err);   /* 先问长度 */
-uint8_t *buf = malloc(need);
-obscuravm_deobf_apply(plan, img, buf, need, &need, &err);
-
-obscuravm_plan_free(plan);
+if (obscuravm_deobf_plan(img, 0, &plan, &stats, &err) == OBSCURA_OK) {
+    uint32_t need = 0;
+    obscuravm_deobf_apply(plan, img, NULL, 0, &need, &err);   /* 先问长度 */
+    uint8_t *buf = malloc(need);
+    obscuravm_deobf_apply(plan, img, buf, need, &need, &err);
+    fwrite(buf, 1, need, stdout);
+    free(buf);
+    obscuravm_plan_free(plan);
+}
 obscuravm_image_free(img);
-free(buf);
 ```
 
-ABI 规则、错误模型、目录与分层见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)。
+## 文档
+
+架构、ABI 规则、各阶段的对拍方式见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)。
 
 ## 许可
 

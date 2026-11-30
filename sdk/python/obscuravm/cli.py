@@ -42,6 +42,20 @@ def _open(args: argparse.Namespace):
     return obscuravm.open(args.path, base=getattr(args, "base", None))
 
 
+def _cmd_triage(args: argparse.Namespace) -> int:
+    t = obscuravm.triage(args.path)
+    print(f"container   : {t.container}")
+    print(f"size        : {t.size}")
+    print(f"entropy     : {t.entropy:.3f}")
+    print(f"verdict     : {t.verdict}")
+    if t.container == "elf":
+        print(f"segments    : {t.segments}")
+        print(f"exec bytes  : {t.exec_bytes}")
+        print(f"relocations : {t.relocations}")
+        print(f"section hdr : {'ok' if t.section_headers_ok else 'broken'}")
+    return 0
+
+
 def _cmd_info(args: argparse.Namespace) -> int:
     with _open(args) as img:
         print(f"file        : {args.path}")
@@ -68,7 +82,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
         with obscuravm.scan(img, policy=args.policy) as scan:
             c = scan.counts
             print(f"policy      : {args.policy}")
-            print(f"br sites    : {c.tail_edges}")
+            print(f"tail edges  : {c.tail_edges}")
             print(f"prologues   : {c.prologues}")
             print(f"call targets: {c.call_targets}")
             print(f"slices      : {c.fragments}")
@@ -114,6 +128,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="obscuravm", description=__doc__)
     parser.add_argument("--version", action="version", version=f"obscuravm {obscuravm.__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p_triage = sub.add_parser("triage", help="判断容器类型与内容是否加密")
+    p_triage.add_argument("path")
+    p_triage.set_defaults(func=_cmd_triage)
 
     p_info = sub.add_parser("info", help="打印镜像结构")
     p_info.add_argument("path")
