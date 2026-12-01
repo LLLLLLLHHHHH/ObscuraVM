@@ -205,6 +205,10 @@ typedef struct ObscuraDispatchEntry {
     uint32_t kind;
     uint64_t bound;
     uint8_t has_bound;
+    /**
+     * 1 = 未经确认（无守卫且读到上限）
+     */
+    uint8_t truncated;
     uint32_t target_count;
 } ObscuraDispatchEntry;
 

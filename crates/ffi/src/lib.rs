@@ -1107,6 +1107,8 @@ pub struct ObscuraDispatchEntry {
     pub kind: u32,
     pub bound: u64,
     pub has_bound: u8,
+    /// 1 = 未经确认（无守卫且读到上限）
+    pub truncated: u8,
     pub target_count: u32,
 }
 
@@ -1189,6 +1191,7 @@ pub unsafe extern "C" fn obscuravm_dispatch_entry(
         kind: if matches!(d.kind, obscuravm_core::flow::TableKind::Relative) { 1 } else { 0 },
         bound: d.bound.unwrap_or(0),
         has_bound: d.bound.is_some() as u8,
+        truncated: d.truncated as u8,
         target_count: d.targets.len() as u32,
     };
     OBSCURA_OK

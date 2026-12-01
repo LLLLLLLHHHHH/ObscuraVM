@@ -22,17 +22,20 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
     with _open(args) as img:
         rep = obscuravm.dispatch(img)
     print(f"br sites    : {rep.sites}")
+    conf, unver = rep.confirmed, rep.unverified
     print(f"dispatches  : {rep.dispatches}   (multi-target; single-target is handled by deobf)")
-    if rep.dispatches:
-        print(f"targets     : {rep.total_targets}   avg {rep.total_targets / rep.dispatches:.1f} per dispatch")
+    print(f"  confirmed : {len(conf):<4} {sum(len(d.targets) for d in conf)} edges   (bounded by cmp guard)")
+    print(f"  unverified: {len(unver):<4} {sum(len(d.targets) for d in unver)} edges   (no guard, stopped at safety cap)")
+
     if args.json:
         import json
 
         print(json.dumps([d.__dict__ for d in rep.items], ensure_ascii=False, indent=2))
         return 0
     for d in rep.items[: args.limit]:
+        mark = "?" if d.truncated else " "
         print(
-            f"  site={d.site:#x} table={d.table:#x} {d.kind:<8} width={d.width} "
+            f" {mark}site={d.site:#x} table={d.table:#x} {d.kind:<8} width={d.width} "
             f"bound={d.bound} targets={len(d.targets)}"
         )
         print("     " + " ".join(f"{t:#x}" for t in d.targets[:8]) + (" ..." if len(d.targets) > 8 else ""))

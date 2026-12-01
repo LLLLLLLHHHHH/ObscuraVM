@@ -89,6 +89,7 @@ class ObscuraDispatchEntry(ctypes.Structure):
         ("kind", ctypes.c_uint32),
         ("bound", ctypes.c_uint64),
         ("has_bound", ctypes.c_uint8),
+        ("truncated", ctypes.c_uint8),
         ("target_count", ctypes.c_uint32),
     ]
 

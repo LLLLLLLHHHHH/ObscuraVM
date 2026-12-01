@@ -58,6 +58,9 @@ pub struct Dispatch {
     pub bound: Option<u64>,
     /// 还原出的目标（去重、升序）
     pub targets: Vec<u64>,
+    /// 没有守卫、且读到安全上限为止 —— 结果**未经确认**，可能读进了相邻数据。
+    /// 有守卫的派发为 false。
+    pub truncated: bool,
 }
 
 impl Dispatch {
@@ -294,6 +297,9 @@ pub fn recognize_site(img: &ElfImage, site: &BrSite) -> Option<Dispatch> {
 
     // 7) 读表
     let cap = bound.unwrap_or(MAX_ENTRIES).min(MAX_ENTRIES);
+    // 无守卫时不要无限读：撞到上限就停，并标记"未经确认"
+    let unguided_cap = 64u64;
+    let mut truncated = false;
     let mut targets: BTreeSet<u64> = BTreeSet::new();
     for i in 0..cap {
         let at = table.wrapping_add(i * width);
@@ -313,7 +319,8 @@ pub fn recognize_site(img: &ElfImage, site: &BrSite) -> Option<Dispatch> {
             break;
         }
         targets.insert(target);
-        if bound.is_none() && targets.len() > 64 {
+        if bound.is_none() && (i + 1) >= unguided_cap {
+            truncated = true;
             break;
         }
     }
@@ -330,6 +337,7 @@ pub fn recognize_site(img: &ElfImage, site: &BrSite) -> Option<Dispatch> {
         kind,
         bound,
         targets: targets.into_iter().collect(),
+        truncated,
     })
 }
 

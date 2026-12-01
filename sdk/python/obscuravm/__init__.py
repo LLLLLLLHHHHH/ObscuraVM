@@ -281,6 +281,7 @@ class DispatchItem:
     kind: str
     bound: int | None
     targets: tuple[int, ...]
+    truncated: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -295,6 +296,16 @@ class DispatchReport:
     @property
     def total_targets(self) -> int:
         return sum(len(d.targets) for d in self.items)
+
+    @property
+    def confirmed(self) -> tuple[DispatchItem, ...]:
+        """有 `cmp` 守卫、边界确定的派发。"""
+        return tuple(d for d in self.items if not d.truncated)
+
+    @property
+    def unverified(self) -> tuple[DispatchItem, ...]:
+        """无守卫、读到安全上限为止，可能读进相邻数据。"""
+        return tuple(d for d in self.items if d.truncated)
 
 
 def dispatch(img: Image) -> DispatchReport:
@@ -332,6 +343,7 @@ def dispatch(img: Image) -> DispatchReport:
                     kind="relative" if entry.kind else "absolute",
                     bound=int(entry.bound) if entry.has_bound else None,
                     targets=tuple(int(x) for x in buf),
+                    truncated=bool(entry.truncated),
                 )
             )
     finally:
