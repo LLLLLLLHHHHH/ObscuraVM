@@ -73,6 +73,13 @@ fn is_stub(img: &ElfImage, br: u64, seg_start: u64) -> bool {
     p & 0x9F00_001F == 0x9000_0010
 }
 
+/// 间接分支：`BR` 与其指针认证版 `BRAA/BRAAZ/BRAB/BRABZ`。
+///
+/// 掩码 `0xFFFF_FC00` 同时覆盖 `...0800/..0A00` 与 `...0C00/..0E00`——
+/// 认证修饰寄存器位（Rm）被吃掉，剩下的是操作码。
+fn is_indirect_branch(w: u32) -> bool {
+    w & 0xFFFF_FC1F == 0xD61F_0000 || w & 0xFFFF_FC00 == 0xD71F_0800 || w & 0xFFFF_FC00 == 0xD71F_0C00
+}
 /// 扫描可执行段，找出所有 `BR` 站点。
 pub fn br_sites(img: &ElfImage, options: DetectOptions) -> Vec<BrSite> {
     let mut out = Vec::new();
@@ -86,7 +93,7 @@ pub fn br_sites(img: &ElfImage, options: DetectOptions) -> Vec<BrSite> {
                 continue;
             };
             let w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-            if w & 0xFFFF_FC1F == 0xD61F_0000 {
+            if is_indirect_branch(w) {
                 if !(options.plt_filter && is_stub(img, va, start)) {
                     out.push(BrSite {
                         br: va,

@@ -86,11 +86,21 @@ impl Instruction {
 }
 
 /// (mask, value, family, kind)，顺序即优先级。
-const RULES: [(u32, u32, Family, Kind); 11] = [
+const RULES: [(u32, u32, Family, Kind); 17] = [
     (0xFC00_0000, 0x9400_0000, Family::Bl, Kind::Call),
     (0xFC00_0000, 0x1400_0000, Family::B, Kind::Branch),
     (0xFFFF_FC1F, 0xD63F_0000, Family::Blr, Kind::IndirectCall),
     (0xFFFF_FC1F, 0xD61F_0000, Family::Br, Kind::Indirect),
+    // 指针认证版间接分支：BRAA/BRAAZ、BRAB/BRABZ（掩码吃掉 Rn/Rm）。
+    // 它们同样"跳到寄存器里的地址"，只是多一步认证，必须当成块终止符，
+    // 否则搬家时会把后面的数据当指令一起搬走。
+    (0xFFFF_FC00, 0xD71F_0800, Family::Br, Kind::Indirect),
+    (0xFFFF_FC00, 0xD71F_0C00, Family::Br, Kind::Indirect),
+    (0xFFFF_FC00, 0xD73F_0800, Family::Blr, Kind::IndirectCall),
+    (0xFFFF_FC00, 0xD73F_0C00, Family::Blr, Kind::IndirectCall),
+    // BRK / HLT：停机，块到此为止（与 UDF 同类）。
+    (0xFFE0_001F, 0xD420_0000, Family::Udf, Kind::Terminal),
+    (0xFFE0_001F, 0xD440_0000, Family::Udf, Kind::Terminal),
     (0xFFFF_FC1F, 0xD65F_0000, Family::Ret, Kind::Return),
     (0xFF00_0010, 0x5400_0000, Family::BCond, Kind::Cond),
     (0x7E00_0000, 0x3400_0000, Family::Cbz, Kind::Cond),
@@ -281,6 +291,17 @@ mod tests {
     fn aliases_and_fallbacks() {
         assert_eq!(d(0xD65F_0BFF).family, Family::Ret); // RETAA
         assert_eq!(d(0xD65F_0FFF).family, Family::Ret); // RETAB
+    // 指针认证版间接分支必须当块终止符，否则搬家会多搬数据
+    assert_eq!(d(0xD71F_0800).family, Family::Br); // BRAA
+    assert_eq!(d(0xD71F_0A00).family, Family::Br); // BRAAZ
+    assert_eq!(d(0xD71F_0C00).family, Family::Br); // BRAB
+    assert_eq!(d(0xD71F_0E00).family, Family::Br); // BRABZ
+    assert_eq!(d(0xD73F_0800).family, Family::Blr); // BLRAA
+    assert!(d(0xD71F_0800).kind.ends_block());
+    assert!(!d(0xD73F_0800).kind.ends_block()); // BLR* 之后继续
+    // BRK / HLT 也是终止符
+    assert!(d(0xD420_0000).kind.ends_block()); // BRK #0
+    assert!(d(0xD440_0000).kind.ends_block()); // HLT #0
         assert_eq!(d(0xD69F_03E0).family, Family::Eret);
         assert_eq!(d(0x0000_0000).family, Family::Udf);
         assert_eq!(d(0x0000_0000).kind, Kind::Terminal);
