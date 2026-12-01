@@ -46,14 +46,20 @@ impl Memory {
 
     /// 写入。非恒量且整槽对齐时保存表达式，否则按字节写（未知则毒化）。
     pub fn write(&mut self, at: u64, value: &Value, size: usize) {
-        let end = at + size as u64;
+        // 地址可能来自任意计算出的常量：加法必须饱和，否则回绕会让
+        // `range(大..小)` 直接 panic（实测在 libosmss3rdc 上崩过一次）。
+        let end = at.saturating_add(size as u64);
+        let lo = at.saturating_sub(7);
         // 任何覆盖到的表达式槽都必须作废
-        let hit: Vec<u64> = self
-            .expr
-            .range(at.saturating_sub(7)..end)
-            .filter(|(k, _)| **k < end && **k + 8 > at)
-            .map(|(k, _)| *k)
-            .collect();
+        let hit: Vec<u64> = if lo <= end {
+            self.expr
+                .range(lo..end)
+                .filter(|(k, _)| **k < end && **k + 8 > at)
+                .map(|(k, _)| *k)
+                .collect()
+        } else {
+            Vec::new()
+        };
         for k in hit {
             self.expr.remove(&k);
         }
@@ -61,7 +67,7 @@ impl Memory {
         if size == 8 && at % 8 == 0 && !value.is_known() {
             if matches!(value, Value::Unknown) {
                 for i in 0..8 {
-                    self.stack.insert(at + i, None);
+                    self.stack.insert(at.saturating_add(i), None);
                 }
             } else {
                 self.expr.insert(at, value.clone());
@@ -71,7 +77,7 @@ impl Memory {
 
         for i in 0..size.min(8) {
             let byte = value.get().map(|v| (v >> (8 * i)) as u8);
-            self.stack.insert(at + i as u64, byte);
+            self.stack.insert(at.saturating_add(i as u64), byte);
         }
     }
 
@@ -84,7 +90,7 @@ impl Memory {
         }
         let mut value = 0u64;
         for i in 0..size.min(8) {
-            let addr = at + i as u64;
+            let addr = at.saturating_add(i as u64);
             let byte = if let Some(slot) = self.stack.get(&addr) {
                 match slot {
                     Some(b) => *b,
@@ -156,6 +162,19 @@ mod tests {
         let img = synth_with_reloc(0x1124_20);
         let mem = Memory::new(&img);
         assert_eq!(mem.read(&img, 0x1100, 8).get(), Some(0x1124_20));
+    }
+
+    #[test]
+    fn huge_address_write_does_not_panic() {
+        // 地址来自任意常量计算时可能接近 u64::MAX；
+        // 早先 `at + size` 会回绕成小值，导致 `range(大..小)` panic
+        // （实测在 libosmss3rdc-0.0.1.so 上崩过一次）。
+        let img = synth_with_reloc(0x10);
+        let mut mem = Memory::new(&img);
+        mem.write(u64::MAX - 3, &Value::Known(1), 8);
+        let _ = mem.read(&img, u64::MAX - 3, 8);
+        mem.write(u64::MAX, &Value::Unknown, 8);
+        let _ = mem.read(&img, u64::MAX, 8);
     }
 
     #[test]
