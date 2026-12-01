@@ -308,6 +308,11 @@ impl ElfImage {
         self.bytes.get(off..off + len)
     }
 
+    /// 可变字节视图。用于构造测试固件与就地改写；分析路径不应使用。
+    pub fn bytes_mut(&mut self) -> &mut [u8] {
+        &mut self.bytes
+    }
+
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
     }

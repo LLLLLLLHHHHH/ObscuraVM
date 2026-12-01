@@ -1095,3 +1095,150 @@ pub unsafe extern "C" fn obscuravm_diagnose(
     };
     OBSCURA_OK
 }
+/// 一处派发的定长描述。
+#[repr(C)]
+pub struct ObscuraDispatchEntry {
+    pub struct_size: u32,
+    pub site: u64,
+    pub table: u64,
+    pub width: u32,
+    pub scale: u32,
+    /// 0=绝对 1=相对
+    pub kind: u32,
+    pub bound: u64,
+    pub has_bound: u8,
+    pub target_count: u32,
+}
+
+/// 派发识别统计。
+#[repr(C)]
+pub struct ObscuraDispatchStats {
+    pub struct_size: u32,
+    pub sites: u32,
+    pub dispatches: u32,
+    pub total_targets: u32,
+}
+
+/// 派发集合（不透明）。
+/// cbindgen:opaque
+pub struct ObscuraDispatchSet {
+    items: Vec<obscuravm_core::flow::Dispatch>,
+}
+
+/// 控制流重建：识别跳转表派发。
+///
+/// # Safety
+/// `img` 来自 `obscuravm_open*`；`out` 与 `stats` 必须可写。
+#[no_mangle]
+pub unsafe extern "C" fn obscuravm_dispatch(
+    img: *const ObscuraImage,
+    _policy: u32,
+    out: *mut *mut ObscuraDispatchSet,
+    stats: *mut ObscuraDispatchStats,
+    err: *mut ObscuraError,
+) -> i32 {
+    if !err.is_null() {
+        (*err).clear();
+    }
+    if img.is_null() || out.is_null() || stats.is_null() {
+        write_error(err, OBSCURA_E_ARG, "null pointer");
+        return OBSCURA_E_ARG;
+    }
+    let image = &(*img).inner;
+    let sites = obscuravm_core::flow::br_sites(image, obscuravm_core::flow::DetectOptions::default());
+    let items = obscuravm_core::flow::dispatch::recognize(image, &sites);
+    let total: usize = items.iter().map(|d| d.targets.len()).sum();
+    *stats = ObscuraDispatchStats {
+        struct_size: std::mem::size_of::<ObscuraDispatchStats>() as u32,
+        sites: sites.len() as u32,
+        dispatches: items.len() as u32,
+        total_targets: total as u32,
+    };
+    *out = Box::into_raw(Box::new(ObscuraDispatchSet { items }));
+    OBSCURA_OK
+}
+
+/// 取第 `index` 处派发的描述。
+///
+/// # Safety
+/// `set` 来自 `obscuravm_dispatch`；`out` 必须可写。
+#[no_mangle]
+pub unsafe extern "C" fn obscuravm_dispatch_entry(
+    set: *const ObscuraDispatchSet,
+    index: u32,
+    out: *mut ObscuraDispatchEntry,
+    err: *mut ObscuraError,
+) -> i32 {
+    if set.is_null() || out.is_null() {
+        write_error(err, OBSCURA_E_ARG, "null pointer");
+        return OBSCURA_E_ARG;
+    }
+    let items = &(*set).items;
+    let i = index as usize;
+    if i >= items.len() {
+        write_error(err, OBSCURA_E_ARG, "index out of range");
+        return OBSCURA_E_ARG;
+    }
+    let d = &items[i];
+    *out = ObscuraDispatchEntry {
+        struct_size: std::mem::size_of::<ObscuraDispatchEntry>() as u32,
+        site: d.site,
+        table: d.table,
+        width: d.width as u32,
+        scale: d.scale,
+        kind: if matches!(d.kind, obscuravm_core::flow::TableKind::Relative) { 1 } else { 0 },
+        bound: d.bound.unwrap_or(0),
+        has_bound: d.bound.is_some() as u8,
+        target_count: d.targets.len() as u32,
+    };
+    OBSCURA_OK
+}
+
+/// 取第 `index` 处派发的目标地址列表。`cap == 0` 时只查询长度。
+///
+/// # Safety
+/// `set` 来自 `obscuravm_dispatch`；`buf` 至少可写 `cap` 个 u64。
+#[no_mangle]
+pub unsafe extern "C" fn obscuravm_dispatch_targets(
+    set: *const ObscuraDispatchSet,
+    index: u32,
+    buf: *mut u64,
+    cap: u32,
+    need: *mut u32,
+    err: *mut ObscuraError,
+) -> i32 {
+    if set.is_null() || need.is_null() {
+        write_error(err, OBSCURA_E_ARG, "null pointer");
+        return OBSCURA_E_ARG;
+    }
+    let items = &(*set).items;
+    let i = index as usize;
+    if i >= items.len() {
+        write_error(err, OBSCURA_E_ARG, "index out of range");
+        return OBSCURA_E_ARG;
+    }
+    let targets = &items[i].targets;
+    *need = targets.len() as u32;
+    if cap == 0 {
+        return OBSCURA_OK;
+    }
+    if buf.is_null() || (cap as usize) < targets.len() {
+        write_error(err, OBSCURA_E_ARG, "buffer too small");
+        return OBSCURA_E_ARG;
+    }
+    for (k, t) in targets.iter().enumerate() {
+        *buf.add(k) = *t;
+    }
+    OBSCURA_OK
+}
+
+/// 释放派发集合。传 NULL 安全。
+///
+/// # Safety
+/// `set` 必须来自 `obscuravm_dispatch`，且只释放一次。
+#[no_mangle]
+pub unsafe extern "C" fn obscuravm_dispatch_free(set: *mut ObscuraDispatchSet) {
+    if !set.is_null() {
+        drop(Box::from_raw(set));
+    }
+}

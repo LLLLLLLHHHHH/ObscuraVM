@@ -79,6 +79,29 @@ class ObscuraPlanStats(ctypes.Structure):
     ]
 
 
+class ObscuraDispatchEntry(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("site", ctypes.c_uint64),
+        ("table", ctypes.c_uint64),
+        ("width", ctypes.c_uint32),
+        ("scale", ctypes.c_uint32),
+        ("kind", ctypes.c_uint32),
+        ("bound", ctypes.c_uint64),
+        ("has_bound", ctypes.c_uint8),
+        ("target_count", ctypes.c_uint32),
+    ]
+
+
+class ObscuraDispatchStats(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("sites", ctypes.c_uint32),
+        ("dispatches", ctypes.c_uint32),
+        ("total_targets", ctypes.c_uint32),
+    ]
+
+
 class ObscuraDiagnose(ctypes.Structure):
     _fields_ = [
         ("struct_size", ctypes.c_uint32),

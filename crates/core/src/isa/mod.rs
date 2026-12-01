@@ -8,11 +8,13 @@
 
 use crate::image::VAddr;
 
+pub mod defs;
 pub mod encode;
 
 /// 无条件跳转 B 的基码。
 pub const B_OPCODE: u32 = 0x1400_0000;
 
+pub use defs::{base_reg, cmp_imm, index_reg, is_load, is_store, load_signed, load_width, written_reg};
 pub use encode::{byte_range, encode_to, field_bits, retarget, roundtrips};
 
 /// 指令族。族决定位移范围与编码方式。

@@ -17,6 +17,28 @@ from pathlib import Path
 import obscuravm
 
 
+def _cmd_dispatch(args: argparse.Namespace) -> int:
+    """控制流重建：识别跳转表派发并列出还原出的目标。"""
+    with _open(args) as img:
+        rep = obscuravm.dispatch(img)
+    print(f"br sites    : {rep.sites}")
+    print(f"dispatches  : {rep.dispatches}   (multi-target; single-target is handled by deobf)")
+    if rep.dispatches:
+        print(f"targets     : {rep.total_targets}   avg {rep.total_targets / rep.dispatches:.1f} per dispatch")
+    if args.json:
+        import json
+
+        print(json.dumps([d.__dict__ for d in rep.items], ensure_ascii=False, indent=2))
+        return 0
+    for d in rep.items[: args.limit]:
+        print(
+            f"  site={d.site:#x} table={d.table:#x} {d.kind:<8} width={d.width} "
+            f"bound={d.bound} targets={len(d.targets)}"
+        )
+        print("     " + " ".join(f"{t:#x}" for t in d.targets[:8]) + (" ..." if len(d.targets) > 8 else ""))
+    return 0
+
+
 def _cmd_diagnose(args: argparse.Namespace) -> int:
     with _open(args) as img:
         d = obscuravm.diagnose(img, deep=args.deep)
@@ -154,6 +176,14 @@ def main(argv: list[str] | None = None) -> int:
     p_deobf.add_argument("--policy", choices=["precise", "recall"], default="precise")
     p_deobf.add_argument("--deep", action="store_true", help="对未解出站点用更大预算重试（慢约 5 倍）")
     p_deobf.set_defaults(func=_cmd_deobf)
+
+    p_disp = sub.add_parser("dispatch", help="控制流重建：跳转表派发与目标集合")
+    p_disp.add_argument("path")
+    p_disp.add_argument("--base", type=lambda s: int(s, 0), default=None, help="扁平内存 dump 的基址")
+    p_disp.add_argument("--regions", default=None, help="区间描述文件（每块地址与权限）")
+    p_disp.add_argument("--json", action="store_true", help="输出 JSON")
+    p_disp.add_argument("--limit", type=int, default=20, help="最多列出多少处")
+    p_disp.set_defaults(func=_cmd_dispatch)
 
     p_diag = sub.add_parser("diagnose", help="统计未解站点的成因")
     p_diag.add_argument("path")

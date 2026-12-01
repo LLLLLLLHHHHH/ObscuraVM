@@ -270,6 +270,75 @@ def diagnose(img: Image, deep: bool = False) -> Diagnose:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class DispatchItem:
+    """一处还原出来的派发。"""
+
+    site: int
+    table: int
+    width: int
+    scale: int
+    kind: str
+    bound: int | None
+    targets: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class DispatchReport:
+    sites: int
+    items: tuple[DispatchItem, ...]
+
+    @property
+    def dispatches(self) -> int:
+        return len(self.items)
+
+    @property
+    def total_targets(self) -> int:
+        return sum(len(d.targets) for d in self.items)
+
+
+def dispatch(img: Image) -> DispatchReport:
+    """控制流重建：识别跳转表派发，返回「派发站点 → 目标集合」。
+
+    只返回**多目标**的派发——单目标属于普通间接跳转，由 `deobf` 处理。
+    """
+    err = _ffi.ObscuraError()
+    handle = ctypes.c_void_p()
+    stats = _ffi.ObscuraDispatchStats()
+    status = _ffi.LIB.obscuravm_dispatch(
+        ctypes.c_void_p(img._handle), 0, ctypes.byref(handle), ctypes.byref(stats), ctypes.byref(err)
+    )
+    _ffi.check(status, err)
+    items: list[DispatchItem] = []
+    try:
+        for i in range(int(stats.dispatches)):
+            entry = _ffi.ObscuraDispatchEntry()
+            status = _ffi.LIB.obscuravm_dispatch_entry(handle, i, ctypes.byref(entry), ctypes.byref(err))
+            _ffi.check(status, err)
+            need = ctypes.c_uint32(0)
+            _ffi.LIB.obscuravm_dispatch_targets(handle, i, None, 0, ctypes.byref(need), ctypes.byref(err))
+            _ffi.check(status, err)
+            buf = (ctypes.c_uint64 * int(need.value))()
+            status = _ffi.LIB.obscuravm_dispatch_targets(
+                handle, i, buf, int(need.value), ctypes.byref(need), ctypes.byref(err)
+            )
+            _ffi.check(status, err)
+            items.append(
+                DispatchItem(
+                    site=int(entry.site),
+                    table=int(entry.table),
+                    width=int(entry.width),
+                    scale=int(entry.scale),
+                    kind="relative" if entry.kind else "absolute",
+                    bound=int(entry.bound) if entry.has_bound else None,
+                    targets=tuple(int(x) for x in buf),
+                )
+            )
+    finally:
+        _ffi.LIB.obscuravm_dispatch_free(handle)
+    return DispatchReport(sites=int(stats.sites), items=tuple(items))
+
+
 def abi_version() -> int:
     return _ffi.abi_version()
 

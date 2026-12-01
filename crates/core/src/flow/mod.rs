@@ -5,6 +5,7 @@
 pub mod blocks;
 pub mod classify;
 pub mod detect;
+pub mod dispatch;
 pub mod interproc;
 pub mod linearize;
 pub mod prologue;
@@ -13,6 +14,7 @@ pub mod scan;
 
 pub use blocks::{Block, BlockBuilder, SuccKind, Term};
 pub use classify::{classify, Classification, EntryKind};
+pub use dispatch::{recognize, Dispatch, TableKind};
 pub use detect::{br_sites, BrSite, DetectOptions};
 pub use linearize::{collect, is_plt_block, Collected};
 pub use prologue::{ProloguePolicy, Pattern, DEFAULT, PRECISE, RECALL};

@@ -36,6 +36,11 @@
 #define OBSCURA_ABI_VERSION 1
 
 /**
+ * 派发集合（不透明）。
+ */
+typedef struct ObscuraDispatchSet ObscuraDispatchSet;
+
+/**
  * 不透明镜像句柄（布局是实现细节）。
  */
 typedef struct ObscuraImage ObscuraImage;
@@ -174,6 +179,34 @@ typedef struct ObscuraDiagnose {
     uint32_t values_expression;
     uint32_t values_unknown;
 } ObscuraDiagnose;
+
+/**
+ * 派发识别统计。
+ */
+typedef struct ObscuraDispatchStats {
+    uint32_t struct_size;
+    uint32_t sites;
+    uint32_t dispatches;
+    uint32_t total_targets;
+} ObscuraDispatchStats;
+
+/**
+ * 一处派发的定长描述。
+ */
+typedef struct ObscuraDispatchEntry {
+    uint32_t struct_size;
+    uint64_t site;
+    uint64_t table;
+    uint32_t width;
+    uint32_t scale;
+    /**
+     * 0=绝对 1=相对
+     */
+    uint32_t kind;
+    uint64_t bound;
+    uint8_t has_bound;
+    uint32_t target_count;
+} ObscuraDispatchEntry;
 
 /**
  * ABI 版本；SDK 加载后先比对，避免头文件与二进制不一致。
@@ -460,5 +493,49 @@ int32_t obscuravm_diagnose(const struct ObscuraImage *img,
                            uint8_t deep,
                            struct ObscuraDiagnose *out,
                            struct ObscuraError *err);
+
+/**
+ * 控制流重建：识别跳转表派发。
+ *
+ * # Safety
+ * `img` 来自 `obscuravm_open*`；`out` 与 `stats` 必须可写。
+ */
+int32_t obscuravm_dispatch(const struct ObscuraImage *img,
+                           uint32_t _policy,
+                           struct ObscuraDispatchSet **out,
+                           struct ObscuraDispatchStats *stats,
+                           struct ObscuraError *err);
+
+/**
+ * 取第 `index` 处派发的描述。
+ *
+ * # Safety
+ * `set` 来自 `obscuravm_dispatch`；`out` 必须可写。
+ */
+int32_t obscuravm_dispatch_entry(const struct ObscuraDispatchSet *set,
+                                 uint32_t index,
+                                 struct ObscuraDispatchEntry *out,
+                                 struct ObscuraError *err);
+
+/**
+ * 取第 `index` 处派发的目标地址列表。`cap == 0` 时只查询长度。
+ *
+ * # Safety
+ * `set` 来自 `obscuravm_dispatch`；`buf` 至少可写 `cap` 个 u64。
+ */
+int32_t obscuravm_dispatch_targets(const struct ObscuraDispatchSet *set,
+                                   uint32_t index,
+                                   uint64_t *buf,
+                                   uint32_t cap,
+                                   uint32_t *need,
+                                   struct ObscuraError *err);
+
+/**
+ * 释放派发集合。传 NULL 安全。
+ *
+ * # Safety
+ * `set` 必须来自 `obscuravm_dispatch`，且只释放一次。
+ */
+void obscuravm_dispatch_free(struct ObscuraDispatchSet *set);
 
 #endif  /* OBSCURAVM_H */
