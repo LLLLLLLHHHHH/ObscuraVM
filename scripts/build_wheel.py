@@ -78,7 +78,9 @@ def build_wheel() -> Path:
         cwd=ROOT,
         check=True,
     )
-    wheels = sorted(DIST.glob("*.whl"))
+    # 只取本次版本产出的 wheel：dist/ 里可能还有别的版本/平台
+    version = _version()
+    wheels = sorted(DIST.glob(f"obscuravm-{version}-*.whl"))
     if not wheels:
         raise SystemExit("no wheel produced")
     return wheels[0]
@@ -99,6 +101,9 @@ def retag(wheel: Path) -> Path:
 
     old_tag = "py3-none-any"
     new_tag = f"py3-none-{tag}"
+    if old_tag not in wheel.name:
+        # 已经是平台标签了，不要重写：否则新旧同名会把源文件截断
+        return wheel
     target = wheel.with_name(wheel.name.replace(old_tag, new_tag))
 
     with zipfile.ZipFile(wheel) as src, zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as dst:

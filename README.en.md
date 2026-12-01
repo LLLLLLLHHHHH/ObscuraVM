@@ -15,8 +15,10 @@ into relocated fragments.
 | --- | --- |
 | `deobf` | Rewrites indirect branches `br xN` into direct jumps `b target`, restoring control flow |
 | `unsplit` | Moves the split function slices back into a contiguous layout so disassemblers can see whole functions again |
+| `dispatch` | Recognises jump-table dispatchers and recovers the dispatch site → target set edges |
 
-The two are independent. Both produce a **new file**; the input is never modified.
+The first two produce a **new file**; the input is never modified. `dispatch` is analysis
+only — a single `br` may have N targets, which cannot be rewritten into one jump.
 
 ## Install
 
@@ -100,6 +102,43 @@ That means the targets of those 815 branches are not statically determinable —
 values are simply not in the binary. It is **not** a missing instruction in the engine.
 For that case, dump the memory instead (next section).
 
+## Control-flow reconstruction (jump tables)
+
+Flattening dispatchers often compute the next block through a table:
+
+```text
+adrp  x9, table        ; table base
+add   x9, x9, #0x2fc
+cmp   w8, #0xb         ; index bound
+ldrsw x11, [x9, x8]    ; entry
+adr   x10, .+8
+add   x10, x10, x11
+br    x10              ; one of 12 possible targets
+```
+
+`dispatch` turns that back into an edge set:
+
+```bash
+obscuravm dispatch target.so
+```
+
+```
+br sites    : 4220
+dispatches  : 169   (multi-target; single-target is handled by deobf)
+targets     : 10872   avg 64.3 per dispatch
+  site=0x53ae8 table=0x21f20 relative width=4 bound=9 targets=2
+```
+
+Both spellings are supported (index inside the load, or folded into the base),
+with absolute and relative entries. The table length comes from `cmp idx, #imm`;
+without a guard it stops at the first entry that is not a valid instruction address.
+
+Only **word-sized (4/8 byte) and width-aligned** tables are accepted — that constraint
+filters out byte reads in code that merely look like tables. Under-report rather than
+over-report.
+
+`--json` emits structured output for IDA / Ghidra scripts.
+
 ## When it will not help
 
 - **Targets that depend on runtime data**: `xN` in `br xN` comes from a function
@@ -149,6 +188,7 @@ obscuravm triage   target.so                  # container / entropy / ELF facts
 obscuravm info     target.so                  # segments / entry / BSS / relocations
 obscuravm scan     target.so --policy recall  # prologues / tail edges / classification
 obscuravm diagnose target.so [--deep]         # why sites stay unresolved
+obscuravm dispatch target.so [--json]         # jump-table dispatchers and their targets
 obscuravm deobf    target.so -o out.so [--deep]
 obscuravm unsplit  target.so -o new.so
 ```

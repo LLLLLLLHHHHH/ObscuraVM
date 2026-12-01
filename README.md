@@ -13,8 +13,10 @@ Rust 核心 + C ABI + 多语言 SDK。处理对象是**加固过的 AArch64 ELF*
 | --- | --- |
 | `deobf` | 把间接跳转 `br xN` 还原成直接跳转 `b target`，恢复控制流 |
 | `unsplit` | 把被拆碎的函数切片搬回连续布局，让反汇编器/反编译器重新识别出函数 |
+| `dispatch` | 识别跳转表派发，还原「派发站点 → 目标集合」的边集 |
 
-两者互不依赖，产物都是**新文件**，原文件不动。
+前两者产出**新文件**，原文件不动。`dispatch` 只做分析，不产出镜像——
+一处 `br` 可能有 N 个目标，改写不成一条跳转。
 
 ## 安装
 
@@ -96,6 +98,41 @@ stops       :
 这条输出的意思是：815 个间接跳转的目标在静态层面不可确定（值不在二进制里），
 **不是引擎漏了指令**。这种情况改用动态方式取镜像，见下一节。
 
+## 控制流重建（跳转表派发）
+
+扁平化派发器常把下一步算成一次查表：
+
+```text
+adrp  x9, table        ; 表基址
+add   x9, x9, #0x2fc
+cmp   w8, #0xb         ; 索引上界
+ldrsw x11, [x9, x8]    ; 表项
+adr   x10, .+8
+add   x10, x10, x11
+br    x10              ; 12 个可能目标之一
+```
+
+`dispatch` 把这类结构还原成边集：
+
+```bash
+obscuravm dispatch target.so
+```
+
+```
+br sites    : 4220
+dispatches  : 169   (multi-target; single-target is handled by deobf)
+targets     : 10872   avg 64.3 per dispatch
+  site=0x53ae8 table=0x21f20 relative width=4 bound=9 targets=2
+```
+
+支持两种写法（索引写在加载里，或先算进基址）、绝对与相对表项；
+表长度用 `cmp idx, #imm` 定界，没有守卫就按「目标是否为合法指令地址」停止。
+
+只认**字宽（4/8 字节）且按宽度对齐**的表——这条约束把代码里"长得像表"的
+字节读取全部滤掉，宁可少报。
+
+`--json` 输出结构化结果，便于喂给 IDA / Ghidra 脚本。
+
 ## 什么时候它帮不上忙
 
 - **目标依赖运行期数据**：`br xN` 里的 `xN` 来自函数入参、线程指针或查表结果。
@@ -141,6 +178,7 @@ obscuravm triage   target.so                  # 容器 / 熵 / ELF 结构
 obscuravm info     target.so                  # 段表 / 入口 / BSS / 重定位
 obscuravm scan     target.so --policy recall  # 序言 / 尾跳 / 分类计数
 obscuravm diagnose target.so [--deep]         # 未解站点的成因分布
+obscuravm dispatch target.so [--json]         # 跳转表派发与目标集合
 obscuravm deobf    target.so -o out.so [--deep]
 obscuravm unsplit  target.so -o new.so
 ```

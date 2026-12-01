@@ -415,3 +415,13 @@ mod tests {
         assert!(recognize_site(&img, &site).is_none());
     }
 }
+/// 把还原出的派发边转成 `BlockBuilder` 能吃的形态（站点 → 目标列表）。
+///
+/// 用途：`unsplit` 的可达性传播默认不跟随间接跳转（那是与参考实现逐字节一致的前提），
+/// 打开这个开关后用重建出的边去扩展可达集，能多认出一批函数。
+pub fn to_br_targets(items: &[Dispatch]) -> std::collections::BTreeMap<u64, Vec<u64>> {
+    items
+        .iter()
+        .map(|d| (d.site, d.targets.clone()))
+        .collect()
+}
