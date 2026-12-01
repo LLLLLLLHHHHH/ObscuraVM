@@ -17,8 +17,8 @@ use crate::solve::{run, Budget, StopReason, Value};
 pub const LADDER: [(u32, bool, u32); 4] = [
     (64, false, 8),
     (150, true, 8),
-    (400, false, 64),
-    (400, true, 64),
+    (200, false, 16),
+    (200, true, 16),
 ];
 
 /// 诊断报告。
