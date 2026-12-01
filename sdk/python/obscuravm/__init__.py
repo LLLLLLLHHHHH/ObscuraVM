@@ -35,7 +35,7 @@ __all__ = [
     "__version__",
 ]
 
-__version__ = "0.3.6"
+__version__ = "0.3.8"
 
 _SEG_KIND = {0: "load", 1: "dynamic", 2: "other"}
 
