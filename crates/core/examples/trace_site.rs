@@ -34,9 +34,9 @@ fn main() {
         let before = if pc == s.br { Some(show(&regs.x(br_reg))) } else { None };
         let ctl = step(&img, &mut mem, &mut regs, pc);
         if let Some(v) = before {
-            println!("  {pc:#x}: br x{br_reg} <- {v}");
+            println!("  {pc:#x}: br x{br_reg} <- {v}   x10={:?} x11={:?} x12={:?} flags={:?}", regs.x(10).get(), regs.x(11).get(), regs.x(12).get(), regs.flags);
         } else {
-            println!("  {pc:#x}: {w:#010x} {:?}", ins.family);
+            println!("  {pc:#x}: {w:#010x} {:?}  flags={:?}", ins.family, regs.flags);
         }
         match ctl {
             Control::Next => pc += 4,

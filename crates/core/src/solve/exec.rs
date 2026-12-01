@@ -624,7 +624,9 @@ pub fn step(img: &ElfImage, mem: &mut Memory, regs: &mut Regs, pc: u64) -> Contr
         let sf = (w >> 31) & 1 == 1;
         let op = (w >> 30) & 1 == 1; // 0 = CSEL/CSINC, 1 = CSINV/CSNEG
         let o2 = (w >> 10) & 1 == 1; // 0 = CSEL/CSINV, 1 = CSINC/CSNEG
-        let taken = cond_holds(w & 0xF, regs.flags);
+        // 条件码在 bit 15-12；早先误用 w & 0xF（那是 Rd 的低 4 位），
+        // 会把 LS/GT 之类的错码当成真条件，导致选错手臂。
+        let taken = cond_holds((w >> 12) & 0xF, regs.flags);
         let res = match taken {
             Some(true) => regs.read_rn(rn(w)).get(),
             Some(false) => regs.x(rm(w)).get().map(|v| match (op, o2) {
