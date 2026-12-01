@@ -1,7 +1,10 @@
 use std::path::{Path, PathBuf};
 
 fn main() {
-    let root = r"D:\Code\apks_4fe2e759\_native";
+    let Some(root) = std::env::args().nth(1) else {
+        eprintln!("用法: diag_sweep <样本目录>");
+        return;
+    };
     let mut files: Vec<PathBuf> = Vec::new();
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
         if let Ok(rd) = std::fs::read_dir(dir) {
@@ -12,7 +15,7 @@ fn main() {
             }
         }
     }
-    walk(Path::new(root), &mut files);
+    walk(Path::new(&root), &mut files);
     files.sort();
     for f in files {
         let name = f.file_name().unwrap().to_string_lossy().to_string();

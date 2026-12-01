@@ -632,7 +632,7 @@ unsafe fn obscuravm_deobf_plan_impl__inner(
     let mut ladder: Vec<(u32, bool, u32)> = vec![(64, false, 8), (150, true, 8)];
     if deep {
         // 深挖档：200 步 / 16 状态。
-        // 原先用 400/64，在 libmetasec_ml 这类样本上单站点状态爆炸，
+        // 原先用 400/64，在大型加固库上单站点状态爆炸，
         // 实测占用 8 GB 以上内存；200/16 在缺口站点上多解出 96 处
         // （其中 91 处与参考实现目标一致、零冲突），内存稳定。
         ladder.push((200, false, 16));
@@ -1140,7 +1140,18 @@ unsafe fn obscuravm_diagnose__inner(
         cause_arith: n(&report.causes, "算术合成（操作数未知）"),
         cause_table_index: n(&report.causes, "加载：表派发但索引未知"),
         cause_engine_gap: n(&report.causes, "加载：地址可算却未解（引擎缺口）"),
-        cause_other: n(&report.causes, "其它定义"),
+        // 兜底：其它 = 未解总数 − 已归类。这样新增成因类别时不会漏统计，
+        // 也不会破坏"各成因之和 == 未解数"这条不变量。
+        cause_other: (report.unresolved() as u32
+            - n(&report.causes, "加载：基址是运行期指针（需动态）")
+            - n(&report.causes, "加载：槽位在文件里为空（运行期写入）")
+            - n(&report.causes, "加载：地址未映射（需动态）")
+            - n(&report.causes, "条件选择（条件未知）")
+            - n(&report.causes, "无块内定义（目标由调用方给出）")
+            - n(&report.causes, "算术合成（操作数未知）")
+            - n(&report.causes, "加载：表派发但索引未知")
+            - n(&report.causes, "加载：地址可算却未解（引擎缺口）")
+            - n(&report.causes, "PLT 桩（按设计跳过）")) as u32,
         cause_plt: n(&report.causes, "PLT 桩（按设计跳过）"),
     };
     OBSCURA_OK
