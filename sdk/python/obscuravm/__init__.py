@@ -270,6 +270,7 @@ def diagnose(img: Image, deep: bool = False) -> Diagnose:
             "table_index": int(out.cause_table_index),
             "engine_gap": int(out.cause_engine_gap),
             "other": int(out.cause_other),
+            "plt_stub": int(out.cause_plt),
         },
         values={
             "constant": int(out.values_constant),

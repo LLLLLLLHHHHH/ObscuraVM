@@ -118,6 +118,18 @@ pub fn classify(img: &ElfImage, site: u64) -> &'static str {
         return "读不到指令";
     };
     let bw = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+
+    // PLT 桩：`br x17` 且 12 字节前是 `adrp x16`。这类站点按设计跳过
+    // （打补丁没有意义——桩跳的是 GOT 里解析出来的地址）。
+    if (bw >> 5) & 0x1F == 17 && site >= 12 {
+        if let Some(prev) = img.read(VAddr(site - 12), 4) {
+            let p = u32::from_le_bytes([prev[0], prev[1], prev[2], prev[3]]);
+            if p & 0x9F00_001F == 0x9000_0010 {
+                return "PLT 桩（按设计跳过）";
+            }
+        }
+    }
+
     let reg = (bw >> 5) & 0x1F;
     let ctx = Ctx::at(img, site);
 
@@ -169,6 +181,11 @@ pub fn classify(img: &ElfImage, site: u64) -> &'static str {
                     base_v
                 }
             };
+            // 算出来的"地址"必须像个指针。寄存器装的是小整数（如 1）时，
+            // 它根本不是指针，读出来的字节也没有意义。
+            if addr < 0x1000 {
+                return "加载：基址不是指针（小整数）";
+            }
             let width = 1usize << ((w >> 30) & 3);
             match img.read(VAddr(addr), width) {
                 None => "加载：地址未映射（需动态）",

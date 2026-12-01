@@ -16,7 +16,6 @@ fn main() {
         for &(steps, use_func, states) in &ladder {
             let entry = if use_func { match s.func_start { Some(f) => f, None => continue } } else { s.block_start };
             let o = run(&img, entry, Budget { max_steps: steps, max_states: states });
-            if !o.complete { continue }
             if let Some(ts) = o.target_of(s.br) {
                 let joined: Vec<String> = ts.iter().map(|t| format!("{t:x}")).collect();
                 println!("{:x}\t{}", s.br, joined.join(","));

@@ -233,6 +233,10 @@ typedef struct ObscuraDiagnose {
      * 未解成因：其它
      */
     uint32_t cause_other;
+    /**
+     * 未解成因：PLT 桩（按设计跳过）
+     */
+    uint32_t cause_plt;
 } ObscuraDiagnose;
 
 /**

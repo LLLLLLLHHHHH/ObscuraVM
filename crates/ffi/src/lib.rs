@@ -1087,6 +1087,8 @@ pub struct ObscuraDiagnose {
     pub cause_engine_gap: u32,
     /// 未解成因：其它
     pub cause_other: u32,
+    /// 未解成因：PLT 桩（按设计跳过）
+    pub cause_plt: u32,
 }
 
 /// 诊断：跑完整阶梯，统计"没解出的为什么"。
@@ -1139,6 +1141,7 @@ unsafe fn obscuravm_diagnose__inner(
         cause_table_index: n(&report.causes, "加载：表派发但索引未知"),
         cause_engine_gap: n(&report.causes, "加载：地址可算却未解（引擎缺口）"),
         cause_other: n(&report.causes, "其它定义"),
+        cause_plt: n(&report.causes, "PLT 桩（按设计跳过）"),
     };
     OBSCURA_OK
 }

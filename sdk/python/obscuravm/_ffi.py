@@ -124,6 +124,7 @@ class ObscuraDiagnose(ctypes.Structure):
         ("cause_table_index", ctypes.c_uint32),
         ("cause_engine_gap", ctypes.c_uint32),
         ("cause_other", ctypes.c_uint32),
+        ("cause_plt", ctypes.c_uint32),
     ]
 
 
