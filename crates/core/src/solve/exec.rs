@@ -433,7 +433,12 @@ pub fn step(img: &ElfImage, mem: &mut Memory, regs: &mut Regs, pc: u64) -> Contr
             let load = (w >> 22) & 1 == 1;
             let imm9 = ((((w >> 12) & 0x1FF) as i64) << 55) >> 55;
             let Some(base) = regs.read_rn(rn(w)).get() else {
-                regs.set_x(rd(w), Value::Unknown);
+                // 存储指令的 rd 是源寄存器，不能被清掉
+                if load {
+                    regs.set_x(rd(w), Value::Unknown);
+                } else {
+                    regs.set_rd(rn(w), Value::Unknown);
+                }
                 return Control::Next;
             };
             let addr = if idx == 3 { base.wrapping_add(imm9 as u64) } else { base };
@@ -458,7 +463,7 @@ pub fn step(img: &ElfImage, mem: &mut Memory, regs: &mut Regs, pc: u64) -> Contr
                 } else {
                     mem.write(addr, &regs.x(rd(w)), size);
                 }
-            } else {
+            } else if load {
                 regs.set_x(rd(w), Value::Unknown);
             }
             return Control::Next;
@@ -481,7 +486,11 @@ pub fn step(img: &ElfImage, mem: &mut Memory, regs: &mut Regs, pc: u64) -> Contr
                         mem.write(addr, &regs.x(rd(w)), size);
                     }
                 }
-                _ => regs.set_x(rd(w), Value::Unknown),
+                _ => {
+                    if load {
+                        regs.set_x(rd(w), Value::Unknown);
+                    }
+                }
             }
             return Control::Next;
         }
