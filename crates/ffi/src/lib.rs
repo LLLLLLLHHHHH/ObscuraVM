@@ -30,6 +30,9 @@ pub const OBSCURA_E_REFUSED: i32 = -2;
 /// I/O 失败。
 pub const OBSCURA_E_IO: i32 = -3;
 
+/// 内部错误：核心 panic 被边界捕获（引擎 bug，不是输入问题）。
+pub const OBSCURA_E_INTERNAL: i32 = -4;
+
 /// ABI 版本。任何不兼容变更都必须递增。
 pub const OBSCURA_ABI_VERSION: u32 = 1;
 
@@ -142,6 +145,32 @@ pub struct ObscuraScanCounts {
     pub candidates: u32,
 }
 
+/// 统一的边界保护：把内部 panic 转成 `OBSCURA_E_INTERNAL`。
+///
+/// 为什么必须做：panic 跨 `extern "C"` 边界会直接 abort 进程——
+/// 批量分析时一个畸形样本就能带走整个任务。
+fn caught<F: FnOnce() -> i32>(err: *mut ObscuraError, f: F) -> i32 {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(code) => code,
+        Err(payload) => {
+            let msg = panic_text(&payload);
+            unsafe { write_error(err, OBSCURA_E_INTERNAL, &msg) };
+            OBSCURA_E_INTERNAL
+        }
+    }
+}
+
+/// 从 panic 载荷里取一段可读文本。
+fn panic_text(payload: &Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        return format!("internal panic: {s}");
+    }
+    if let Some(s) = payload.downcast_ref::<String>() {
+        return format!("internal panic: {s}");
+    }
+    "internal panic".to_string()
+}
+
 unsafe fn write_error(err: *mut ObscuraError, code: i32, msg: &str) {
     if let Some(e) = err.as_mut() {
         e.set(code, msg);
@@ -158,8 +187,7 @@ pub extern "C" fn obscuravm_abi_version() -> u32 {
 ///
 /// # Safety
 /// `path` 必须是 NUL 结尾的合法 C 字符串；`out` 必须可写。
-#[no_mangle]
-pub unsafe extern "C" fn obscuravm_open(
+unsafe fn obscuravm_open__inner(
     path: *const c_char,
     out: *mut *mut ObscuraImage,
     err: *mut ObscuraError,
@@ -367,8 +395,7 @@ pub unsafe extern "C" fn obscuravm_error_free(err: *mut ObscuraError) {
 ///
 /// # Safety
 /// `img` 来自 `obscuravm_open`；`out` 必须可写。
-#[no_mangle]
-pub unsafe extern "C" fn obscuravm_scan(
+unsafe fn obscuravm_scan__inner(
     img: *const ObscuraImage,
     policy: u32,
     include_last_word: u8,
@@ -572,7 +599,7 @@ pub unsafe extern "C" fn obscuravm_deobf_plan_deep(
     obscuravm_deobf_plan_impl(img, policy, deep != 0, out, stats, err)
 }
 
-unsafe fn obscuravm_deobf_plan_impl(
+unsafe fn obscuravm_deobf_plan_impl__inner(
     img: *const ObscuraImage,
     policy: u32,
     deep: bool,
@@ -652,8 +679,7 @@ unsafe fn obscuravm_deobf_plan_impl(
 ///
 /// # Safety
 /// `plan` 来自 `obscuravm_deobf_plan`；`buf` 至少可写 `cap` 字节。
-#[no_mangle]
-pub unsafe extern "C" fn obscuravm_deobf_apply(
+unsafe fn obscuravm_deobf_apply__inner(
     plan: *const ObscuraPlan,
     img: *const ObscuraImage,
     buf: *mut u8,
@@ -703,8 +729,7 @@ pub unsafe extern "C" fn obscuravm_plan_free(plan: *mut ObscuraPlan) {
 ///
 /// # Safety
 /// `img` 来自 `obscuravm_open`；`out` 与 `stats` 必须可写。
-#[no_mangle]
-pub unsafe extern "C" fn obscuravm_unsplit(
+unsafe fn obscuravm_unsplit__inner(
     img: *const ObscuraImage,
     policy: u32,
     out: *mut *mut ObscuraUnsplit,
@@ -806,8 +831,7 @@ pub unsafe extern "C" fn obscuravm_unsplit(
 ///
 /// # Safety
 /// `plan` 来自 `obscuravm_unsplit`；`buf` 至少可写 `cap` 字节。
-#[no_mangle]
-pub unsafe extern "C" fn obscuravm_unsplit_apply(
+unsafe fn obscuravm_unsplit_apply__inner(
     plan: *const ObscuraUnsplit,
     buf: *mut u8,
     cap: u32,
@@ -864,8 +888,7 @@ pub struct ObscuraTriage {
 ///
 /// # Safety
 /// `path` 必须是以 NUL 结尾的合法 UTF-8；`out` 必须可写。
-#[no_mangle]
-pub unsafe extern "C" fn obscuravm_triage(
+unsafe fn obscuravm_triage__inner(
     path: *const std::os::raw::c_char,
     out: *mut ObscuraTriage,
     err: *mut ObscuraError,
@@ -928,8 +951,7 @@ pub unsafe extern "C" fn obscuravm_triage(
 ///
 /// # Safety
 /// `path` 必须是以 NUL 结尾的合法 UTF-8；`out` 必须可写。
-#[no_mangle]
-pub unsafe extern "C" fn obscuravm_open_flat(
+unsafe fn obscuravm_open_flat__inner(
     path: *const std::os::raw::c_char,
     base: u64,
     out: *mut *mut ObscuraImage,
@@ -978,8 +1000,7 @@ pub unsafe extern "C" fn obscuravm_open_flat(
 ///
 /// # Safety
 /// 两个路径都必须是以 NUL 结尾的合法 UTF-8；`out` 必须可写。
-#[no_mangle]
-pub unsafe extern "C" fn obscuravm_open_regions(
+unsafe fn obscuravm_open_regions__inner(
     dump_path: *const std::os::raw::c_char,
     regions_path: *const std::os::raw::c_char,
     out: *mut *mut ObscuraImage,
@@ -1074,8 +1095,7 @@ pub struct ObscuraDiagnose {
 ///
 /// # Safety
 /// `img` 来自 `obscuravm_open*`；`out` 必须可写。
-#[no_mangle]
-pub unsafe extern "C" fn obscuravm_diagnose(
+unsafe fn obscuravm_diagnose__inner(
     img: *const ObscuraImage,
     deep: u8,
     out: *mut ObscuraDiagnose,
@@ -1158,8 +1178,7 @@ pub struct ObscuraDispatchSet {
 ///
 /// # Safety
 /// `img` 来自 `obscuravm_open*`；`out` 与 `stats` 必须可写。
-#[no_mangle]
-pub unsafe extern "C" fn obscuravm_dispatch(
+unsafe fn obscuravm_dispatch__inner(
     img: *const ObscuraImage,
     _policy: u32,
     out: *mut *mut ObscuraDispatchSet,
@@ -1270,5 +1289,144 @@ pub unsafe extern "C" fn obscuravm_dispatch_targets(
 pub unsafe extern "C" fn obscuravm_dispatch_free(set: *mut ObscuraDispatchSet) {
     if !set.is_null() {
         drop(Box::from_raw(set));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn obscuravm_open(
+    path: *const c_char,
+    out: *mut *mut ObscuraImage,
+    err: *mut ObscuraError,
+) -> i32 {
+    caught(err, || obscuravm_open__inner(path, out, err))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn obscuravm_open_flat(
+    path: *const std::os::raw::c_char,
+    base: u64,
+    out: *mut *mut ObscuraImage,
+    err: *mut ObscuraError,
+) -> i32 {
+    caught(err, || obscuravm_open_flat__inner(path, base, out, err))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn obscuravm_open_regions(
+    dump_path: *const std::os::raw::c_char,
+    regions_path: *const std::os::raw::c_char,
+    out: *mut *mut ObscuraImage,
+    err: *mut ObscuraError,
+) -> i32 {
+    caught(err, || obscuravm_open_regions__inner(dump_path, regions_path, out, err))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn obscuravm_scan(
+    img: *const ObscuraImage,
+    policy: u32,
+    include_last_word: u8,
+    out: *mut *mut ObscuraScan,
+    err: *mut ObscuraError,
+) -> i32 {
+    caught(err, || obscuravm_scan__inner(img, policy, include_last_word, out, err))
+}
+
+unsafe fn obscuravm_deobf_plan_impl(
+    img: *const ObscuraImage,
+    policy: u32,
+    deep: bool,
+    out: *mut *mut ObscuraPlan,
+    stats: *mut ObscuraPlanStats,
+    err: *mut ObscuraError,
+) -> i32 {
+    caught(err, || obscuravm_deobf_plan_impl__inner(img, policy, deep, out, stats, err))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn obscuravm_deobf_apply(
+    plan: *const ObscuraPlan,
+    img: *const ObscuraImage,
+    buf: *mut u8,
+    cap: u32,
+    need: *mut u32,
+    err: *mut ObscuraError,
+) -> i32 {
+    caught(err, || obscuravm_deobf_apply__inner(plan, img, buf, cap, need, err))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn obscuravm_unsplit(
+    img: *const ObscuraImage,
+    policy: u32,
+    out: *mut *mut ObscuraUnsplit,
+    stats: *mut ObscuraUnsplitStats,
+    err: *mut ObscuraError,
+) -> i32 {
+    caught(err, || obscuravm_unsplit__inner(img, policy, out, stats, err))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn obscuravm_unsplit_apply(
+    plan: *const ObscuraUnsplit,
+    buf: *mut u8,
+    cap: u32,
+    need: *mut u32,
+    err: *mut ObscuraError,
+) -> i32 {
+    caught(err, || obscuravm_unsplit_apply__inner(plan, buf, cap, need, err))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn obscuravm_triage(
+    path: *const std::os::raw::c_char,
+    out: *mut ObscuraTriage,
+    err: *mut ObscuraError,
+) -> i32 {
+    caught(err, || obscuravm_triage__inner(path, out, err))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn obscuravm_diagnose(
+    img: *const ObscuraImage,
+    deep: u8,
+    out: *mut ObscuraDiagnose,
+    err: *mut ObscuraError,
+) -> i32 {
+    caught(err, || obscuravm_diagnose__inner(img, deep, out, err))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn obscuravm_dispatch(
+    img: *const ObscuraImage,
+    _policy: u32,
+    out: *mut *mut ObscuraDispatchSet,
+    stats: *mut ObscuraDispatchStats,
+    err: *mut ObscuraError,
+) -> i32 {
+    caught(err, || obscuravm_dispatch__inner(img, _policy, out, stats, err))
+}
+
+#[cfg(test)]
+mod boundary_tests {
+    use super::*;
+
+    #[test]
+    fn panic_becomes_error_code() {
+        // 边界保护的核心契约：内部 panic 不得穿透到 C/Python 调用方。
+        let mut err = ObscuraError { code: 0, message: std::ptr::null_mut() };
+        let code = caught(&mut err as *mut _, || -> i32 { panic!("boom") });
+        assert_eq!(code, OBSCURA_E_INTERNAL);
+        assert_eq!(err.code, OBSCURA_E_INTERNAL);
+        assert!(!err.message.is_null());
+        unsafe { obscuravm_error_free(&mut err) };
+    }
+
+    #[test]
+    fn normal_path_passes_through() {
+        let mut err = ObscuraError { code: 0, message: std::ptr::null_mut() };
+        let code = caught(&mut err as *mut _, || OBSCURA_OK);
+        assert_eq!(code, OBSCURA_OK);
+        assert_eq!(err.code, 0);
     }
 }

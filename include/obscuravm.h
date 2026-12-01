@@ -31,6 +31,11 @@
 #define OBSCURA_E_IO -3
 
 /**
+ * 内部错误：核心 panic 被边界捕获（引擎 bug，不是输入问题）。
+ */
+#define OBSCURA_E_INTERNAL -4
+
+/**
  * ABI 版本。任何不兼容变更都必须递增。
  */
 #define OBSCURA_ABI_VERSION 1
@@ -61,14 +66,6 @@ typedef struct ObscuraScan ObscuraScan;
 typedef struct ObscuraUnsplit ObscuraUnsplit;
 
 /**
- * 错误详情。`message` 由本库分配，调用方负责 `obscuravm_error_free`。
- */
-typedef struct ObscuraError {
-    int32_t code;
-    char *message;
-} ObscuraError;
-
-/**
  * 镜像概览。首字段是自身大小，便于后续无痛加字段。
  */
 typedef struct ObscuraImageInfo {
@@ -84,6 +81,14 @@ typedef struct ObscuraImageInfo {
     uint64_t bss_start;
     uint64_t bss_end;
 } ObscuraImageInfo;
+
+/**
+ * 错误详情。`message` 由本库分配，调用方负责 `obscuravm_error_free`。
+ */
+typedef struct ObscuraError {
+    int32_t code;
+    char *message;
+} ObscuraError;
 
 /**
  * 段描述。`kind`：0 = load，1 = dynamic，2 = 其它。
@@ -120,6 +125,28 @@ typedef struct ObscuraPlanStats {
     uint32_t patched;
     uint32_t refused;
 } ObscuraPlanStats;
+
+/**
+ * 一处派发的定长描述。
+ */
+typedef struct ObscuraDispatchEntry {
+    uint32_t struct_size;
+    uint64_t site;
+    uint64_t table;
+    uint32_t width;
+    uint32_t scale;
+    /**
+     * 0=绝对 1=相对
+     */
+    uint32_t kind;
+    uint64_t bound;
+    uint8_t has_bound;
+    /**
+     * 1 = 未经确认（无守卫且读到上限）
+     */
+    uint8_t truncated;
+    uint32_t target_count;
+} ObscuraDispatchEntry;
 
 /**
  * 搬块重建统计。
@@ -219,39 +246,9 @@ typedef struct ObscuraDispatchStats {
 } ObscuraDispatchStats;
 
 /**
- * 一处派发的定长描述。
- */
-typedef struct ObscuraDispatchEntry {
-    uint32_t struct_size;
-    uint64_t site;
-    uint64_t table;
-    uint32_t width;
-    uint32_t scale;
-    /**
-     * 0=绝对 1=相对
-     */
-    uint32_t kind;
-    uint64_t bound;
-    uint8_t has_bound;
-    /**
-     * 1 = 未经确认（无守卫且读到上限）
-     */
-    uint8_t truncated;
-    uint32_t target_count;
-} ObscuraDispatchEntry;
-
-/**
  * ABI 版本；SDK 加载后先比对，避免头文件与二进制不一致。
  */
 uint32_t obscuravm_abi_version(void);
-
-/**
- * 打开镜像。成功时写入 `*out`（调用方负责 `obscuravm_image_free`）。
- *
- * # Safety
- * `path` 必须是 NUL 结尾的合法 C 字符串；`out` 必须可写。
- */
-int32_t obscuravm_open(const char *path, struct ObscuraImage **out, struct ObscuraError *err);
 
 /**
  * 读取镜像概览。
@@ -317,18 +314,6 @@ void obscuravm_image_free(struct ObscuraImage *img);
  * `err` 必须来自本库的回调，且只能释放一次。
  */
 void obscuravm_error_free(struct ObscuraError *err);
-
-/**
- * 扫描可执行段。`policy`：0 = precise，1 = recall。
- *
- * # Safety
- * `img` 来自 `obscuravm_open`；`out` 必须可写。
- */
-int32_t obscuravm_scan(const struct ObscuraImage *img,
-                       uint32_t policy,
-                       uint8_t include_last_word,
-                       struct ObscuraScan **out,
-                       struct ObscuraError *err);
 
 /**
  * 扫描计数（含分类结果）。
@@ -413,19 +398,6 @@ int32_t obscuravm_deobf_plan_deep(const struct ObscuraImage *img,
                                   struct ObscuraError *err);
 
 /**
- * 把补丁应用到镜像上，写出新字节。`cap == 0` 时只查询所需长度。
- *
- * # Safety
- * `plan` 来自 `obscuravm_deobf_plan`；`buf` 至少可写 `cap` 字节。
- */
-int32_t obscuravm_deobf_apply(const struct ObscuraPlan *plan,
-                              const struct ObscuraImage *img,
-                              uint8_t *buf,
-                              uint32_t cap,
-                              uint32_t *need,
-                              struct ObscuraError *err);
-
-/**
  * 释放补丁计划。传 NULL 安全。
  *
  * # Safety
@@ -434,109 +406,12 @@ int32_t obscuravm_deobf_apply(const struct ObscuraPlan *plan,
 void obscuravm_plan_free(struct ObscuraPlan *plan);
 
 /**
- * 搬块重建：把拆碎的切片搬进新段，返回整份新镜像。
- *
- * `policy`：0 = precise，1 = recall。
- *
- * # Safety
- * `img` 来自 `obscuravm_open`；`out` 与 `stats` 必须可写。
- */
-int32_t obscuravm_unsplit(const struct ObscuraImage *img,
-                          uint32_t policy,
-                          struct ObscuraUnsplit **out,
-                          struct ObscuraUnsplitStats *stats,
-                          struct ObscuraError *err);
-
-/**
- * 取搬块结果字节。`cap == 0` 时只查询长度。
- *
- * # Safety
- * `plan` 来自 `obscuravm_unsplit`；`buf` 至少可写 `cap` 字节。
- */
-int32_t obscuravm_unsplit_apply(const struct ObscuraUnsplit *plan,
-                                uint8_t *buf,
-                                uint32_t cap,
-                                uint32_t *need,
-                                struct ObscuraError *err);
-
-/**
  * 释放搬块结果。传 NULL 安全。
  *
  * # Safety
  * `plan` 必须来自 `obscuravm_unsplit`，且只能释放一次。
  */
 void obscuravm_unsplit_free(struct ObscuraUnsplit *plan);
-
-/**
- * 分诊：判断这是什么容器、内容是否被加密。
- *
- * # Safety
- * `path` 必须是以 NUL 结尾的合法 UTF-8；`out` 必须可写。
- */
-int32_t obscuravm_triage(const char *path, struct ObscuraTriage *out, struct ObscuraError *err);
-
-/**
- * 把一段扁平内存 dump 当作镜像打开：整段映射到 `base`，可读可执行。
- *
- * 用途：壳在运行期解密后才给出真正的代码，静态文件里是密文。
- * 把解密后的内存 dump 出来、给出它的原地址，后续分析与普通 ELF 完全相同。
- *
- * 注意：这里只有一个 RX 区。若 dump 里混有数据区，请用带 mapping 的 Rust API
- * （`ElfImage::from_regions`）以保留真实权限，否则数据区会被误算成代码。
- *
- * # Safety
- * `path` 必须是以 NUL 结尾的合法 UTF-8；`out` 必须可写。
- */
-int32_t obscuravm_open_flat(const char *path,
-                            uint64_t base,
-                            struct ObscuraImage **out,
-                            struct ObscuraError *err);
-
-/**
- * 按区间描述文件打开内存 dump：每块贴回它自己的虚拟地址与权限。
- *
- * 比 `obscuravm_open_flat` 精确：dump 里混有数据区时，数据区不会被当成可执行，
- * 分类结果才与真实执行权限一致。
- *
- * 区间文件格式（每行一块，`#` 注释）：
- * ```text
- * # offset  vaddr  size  flags
- * 0x0       0x7f00000000  0x1000  rx
- * 0x1000    0x7f00001000  0x800   rw
- * ```
- *
- * # Safety
- * 两个路径都必须是以 NUL 结尾的合法 UTF-8；`out` 必须可写。
- */
-int32_t obscuravm_open_regions(const char *dump_path,
-                               const char *regions_path,
-                               struct ObscuraImage **out,
-                               struct ObscuraError *err);
-
-/**
- * 诊断：跑完整阶梯，统计"没解出的为什么"。
- *
- * `deep` 非 0 时使用更大的预算（慢约 5 倍）。
- *
- * # Safety
- * `img` 来自 `obscuravm_open*`；`out` 必须可写。
- */
-int32_t obscuravm_diagnose(const struct ObscuraImage *img,
-                           uint8_t deep,
-                           struct ObscuraDiagnose *out,
-                           struct ObscuraError *err);
-
-/**
- * 控制流重建：识别跳转表派发。
- *
- * # Safety
- * `img` 来自 `obscuravm_open*`；`out` 与 `stats` 必须可写。
- */
-int32_t obscuravm_dispatch(const struct ObscuraImage *img,
-                           uint32_t _policy,
-                           struct ObscuraDispatchSet **out,
-                           struct ObscuraDispatchStats *stats,
-                           struct ObscuraError *err);
 
 /**
  * 取第 `index` 处派发的描述。
@@ -569,5 +444,55 @@ int32_t obscuravm_dispatch_targets(const struct ObscuraDispatchSet *set,
  * `set` 必须来自 `obscuravm_dispatch`，且只释放一次。
  */
 void obscuravm_dispatch_free(struct ObscuraDispatchSet *set);
+
+int32_t obscuravm_open(const char *path, struct ObscuraImage **out, struct ObscuraError *err);
+
+int32_t obscuravm_open_flat(const char *path,
+                            uint64_t base,
+                            struct ObscuraImage **out,
+                            struct ObscuraError *err);
+
+int32_t obscuravm_open_regions(const char *dump_path,
+                               const char *regions_path,
+                               struct ObscuraImage **out,
+                               struct ObscuraError *err);
+
+int32_t obscuravm_scan(const struct ObscuraImage *img,
+                       uint32_t policy,
+                       uint8_t include_last_word,
+                       struct ObscuraScan **out,
+                       struct ObscuraError *err);
+
+int32_t obscuravm_deobf_apply(const struct ObscuraPlan *plan,
+                              const struct ObscuraImage *img,
+                              uint8_t *buf,
+                              uint32_t cap,
+                              uint32_t *need,
+                              struct ObscuraError *err);
+
+int32_t obscuravm_unsplit(const struct ObscuraImage *img,
+                          uint32_t policy,
+                          struct ObscuraUnsplit **out,
+                          struct ObscuraUnsplitStats *stats,
+                          struct ObscuraError *err);
+
+int32_t obscuravm_unsplit_apply(const struct ObscuraUnsplit *plan,
+                                uint8_t *buf,
+                                uint32_t cap,
+                                uint32_t *need,
+                                struct ObscuraError *err);
+
+int32_t obscuravm_triage(const char *path, struct ObscuraTriage *out, struct ObscuraError *err);
+
+int32_t obscuravm_diagnose(const struct ObscuraImage *img,
+                           uint8_t deep,
+                           struct ObscuraDiagnose *out,
+                           struct ObscuraError *err);
+
+int32_t obscuravm_dispatch(const struct ObscuraImage *img,
+                           uint32_t _policy,
+                           struct ObscuraDispatchSet **out,
+                           struct ObscuraDispatchStats *stats,
+                           struct ObscuraError *err);
 
 #endif  /* OBSCURAVM_H */

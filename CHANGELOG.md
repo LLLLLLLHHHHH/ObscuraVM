@@ -1,5 +1,38 @@
 # 变更记录
 
+## 0.3.7 — 2026-12-01
+
+FFI 边界加 panic 隔离：内部 panic 不再 abort 进程。
+
+**为什么必须做**
+
+Rust 的 panic 跨 `extern "C"` 边界会**直接 abort**，Python / C 调用方连异常都拿不到。
+本机已实测过一次（`libosmss3rdc-0.0.1.so` 上 `BTreeMap::range` panic → 进程死）。
+批量分析时，一个畸形样本就能带走整个任务。
+
+**做法**
+
+11 个求解相关入口（open / open_flat / open_regions / scan / deobf_plan / deobf_apply /
+unsplit / unsplit_apply / triage / diagnose / dispatch）的实现体改名为 `*__inner`，
+外面套一层 `caught()`：
+
+```rust
+fn caught<F: FnOnce() -> i32>(err: *mut ObscuraError, f: F) -> i32 {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(code) => code,
+        Err(payload) => { /* 写入 OBSCURA_E_INTERNAL + 描述 */ }
+    }
+}
+```
+
+新增错误码 `OBSCURA_E_INTERNAL = -4`，语义是"引擎 bug，不是输入问题"。
+
+**验证**
+
+- 边界单元测试：`panic_becomes_error_code`（panic → −4 + 非空消息）、
+  `normal_path_passes_through`
+- 语料对拍全过：isa / resolve / unsplit 三套，零回归
+- 头文件仍为 29 个导出函数，结构体齐全
 ## 0.3.6 — 2026-12-01
 
 `diagnose` 增加**成因分类**：不再只说"值未知"，而是说"这个值为什么算不出来"。
