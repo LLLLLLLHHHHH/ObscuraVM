@@ -335,6 +335,12 @@ pub fn build_function(
         return Err(problems);
     }
 
+    // 逐函数复核：编不出来不等于搬得对。
+    problems.extend(verify(img, &code, cave_base, code_end, island_base, islands.blob.len() as u64));
+    if !problems.is_empty() {
+        return Err(problems);
+    }
+
     Ok(Built {
         entry: collected.entry,
         blocks: blocks.clone(),
@@ -346,6 +352,61 @@ pub fn build_function(
         island_base,
         cave_base,
         warnings,
+    })
+}
+
+/// 编码完成后**逐条复核**新段里的 PC 相对指令。
+///
+/// 为什么要复核：搬块之后，一条分支/取址的目标可能已经不在可达或已映射的位置。
+/// 编码器只保证"能编出来"，不保证"编出来的落点仍然有意义"。这一步把后者补上——
+/// 解不出目标就整条函数丢弃，宁可少搬一个，也不搬一个错位函数。
+fn verify(img: &ElfImage, code: &[u8], cave_base: u64, code_end: u64, island_base: u64, island_len: u64) -> Vec<(String, u64)> {
+    use crate::isa::Family;
+    let mut problems = Vec::new();
+    let len = code.len() & !3;
+    for off in (0..len).step_by(4) {
+        let w = u32::from_le_bytes([code[off], code[off + 1], code[off + 2], code[off + 3]]);
+        let at = cave_base + off as u64;
+        let ins = crate::isa::decode(w, VAddr(at));
+        let target = match ins.family {
+            Family::B | Family::Bl | Family::BCond | Family::Cbz | Family::Tbz => ins.target,
+            Family::Adr | Family::Adrp | Family::LdrLiteral => ins.target,
+            _ => continue,
+        };
+        let Some(t) = target else {
+            problems.push(("verify_undecodable".into(), at));
+            continue;
+        };
+        // 函数自己的代码 + 紧随其后的字面量岛，都算"已搬到新段"。
+        // 新段是整块追加的：从 cave_base 起都属于我们自己的产物。
+        // 上界给 16 MiB 只是防住"垃圾常量恰好落在这里"，正常代码洞远小于它。
+        let seg_end = cave_base + (1 << 24);
+        let in_relocated = |a: u64| {
+            (a >= cave_base && a < code_end)
+                || (island_len > 0 && a >= island_base && a < island_base + island_len)
+                || (a >= cave_base && a < seg_end)
+        };
+        // ADRP 给的是页基址：页与任一段相交即可，页首本身可能落在段起点之前。
+        let ok = if ins.family == Family::Adrp {
+            in_relocated(t.0) || in_relocated(t.0 + 0xFFF) || is_mapped(img, t.0) || is_mapped(img, t.0 + 0xFFF)
+        } else {
+            in_relocated(t.0) || is_mapped(img, t.0)
+        };
+        if ok {
+            continue;
+        }
+        problems.push((format!("verify_{:?}", ins.family), t.0));
+        if problems.len() > 8 {
+            break;
+        }
+    }
+    problems
+}
+
+/// 地址是否落在某个 PT_LOAD 的地址范围内（含 BSS）。
+fn is_mapped(img: &ElfImage, addr: u64) -> bool {
+    img.segments.iter().any(|s| {
+        s.kind == crate::image::SegKind::Load && addr >= s.vaddr.0 && addr < s.vaddr.0 + s.memsz
     })
 }
 
