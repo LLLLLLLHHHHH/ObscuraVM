@@ -527,17 +527,26 @@ pub fn step(img: &ElfImage, mem: &mut Memory, regs: &mut Regs, pc: u64) -> Contr
     }
 
     // --- 成对访存：STP/LDP（64 位，偏移 / 前索引 / 后索引）---
+    // (load, writeback, post_index, width)
     let pair = match w & 0xFFC0_0000 {
-        0xA900_0000 => Some((false, false, false)),
-        0xA980_0000 => Some((false, true, false)),
-        0xA880_0000 => Some((false, true, true)),
-        0xA940_0000 => Some((true, false, false)),
-        0xA9C0_0000 => Some((true, true, false)),
-        0xA8C0_0000 => Some((true, true, true)),
+        0xA900_0000 => Some((false, false, false, 8)),
+        0xA980_0000 => Some((false, true, false, 8)),
+        0xA880_0000 => Some((false, true, true, 8)),
+        0xA940_0000 => Some((true, false, false, 8)),
+        0xA9C0_0000 => Some((true, true, false, 8)),
+        0xA8C0_0000 => Some((true, true, true, 8)),
+        // 32 位成对（imm7 按 4 缩放）
+        0x2900_0000 => Some((false, false, false, 4)),
+        0x2980_0000 => Some((false, true, false, 4)),
+        0x2880_0000 => Some((false, true, true, 4)),
+        0x2940_0000 => Some((true, false, false, 4)),
+        0x29C0_0000 => Some((true, true, false, 4)),
+        0x28C0_0000 => Some((true, true, true, 4)),
         _ => None,
     };
-    if let Some((load, writeback, post)) = pair {
-        let off = (((w >> 15) & 0x7F) as i64) << 3;
+    if let Some((load, writeback, post, width)) = pair {
+        let off = (((w >> 15) & 0x7F) as i64) * width as i64;
+        let wbytes = width as usize;
         let Some(base) = regs.read_rn(rn(w)).get() else {
             return Control::Next;
         };
@@ -549,11 +558,20 @@ pub fn step(img: &ElfImage, mem: &mut Memory, regs: &mut Regs, pc: u64) -> Contr
         let rt = rd(w);
         let rt2 = (w >> 10) & 0x1F;
         if load {
-            regs.set_x(rt, mem.read(img, addr, 8));
-            regs.set_x(rt2, mem.read(img, addr + 8, 8));
+            let a = mem.read(img, addr, wbytes);
+            let b = mem.read(img, addr + width, wbytes);
+            // 32 位加载零扩展到 64 位
+            let a = if width == 4 { zext32(a) } else { a };
+            let b = if width == 4 { zext32(b) } else { b };
+            regs.set_x(rt, a);
+            regs.set_x(rt2, b);
         } else {
-            mem.write(addr, &regs.x(rt), 8);
-            mem.write(addr + 8, &regs.x(rt2), 8);
+            let a = regs.x(rt);
+            let b = regs.x(rt2);
+            let a = if width == 4 { zext32(a) } else { a };
+            mem.write(addr, &a, wbytes);
+            let b = if width == 4 { zext32(b) } else { b };
+            mem.write(addr + width, &b, wbytes);
         }
         if writeback {
             let new = if post {
@@ -598,20 +616,33 @@ pub fn step(img: &ElfImage, mem: &mut Memory, regs: &mut Regs, pc: u64) -> Contr
         return Control::Next;
     }
 
-    // --- 条件选择（CSEL，仅 64 位）---
-    if w & 0xFFE0_0C00 == 0x9A80_0000 {
+    // --- 条件选择全家桶：CSEL / CSINC / CSINV / CSNEG（32/64 位）---
+    //
+    // 32 位的 csel 极其常见（`csel w8, w13, w8, eq`），早先只匹配 64 位掩码，
+    // 导致整条链在索引寄存器处断成未知。
+    if matches!(w & 0x1FE0_0C00, 0x1A80_0000 | 0x1A80_0400 | 0x5A80_0000 | 0x5A80_0400) {
+        let sf = (w >> 31) & 1 == 1;
+        let op = (w >> 30) & 1 == 1; // 0 = CSEL/CSINC, 1 = CSINV/CSNEG
+        let o2 = (w >> 10) & 1 == 1; // 0 = CSEL/CSINV, 1 = CSINC/CSNEG
         let taken = cond_holds(w & 0xF, regs.flags);
         let res = match taken {
             Some(true) => regs.read_rn(rn(w)).get(),
-            Some(false) => regs.x(rm(w)).get(),
+            Some(false) => regs.x(rm(w)).get().map(|v| match (op, o2) {
+                (false, false) => v,                      // CSEL
+                (false, true) => v.wrapping_add(1),       // CSINC
+                (true, false) => !v,                      // CSINV
+                (true, true) => v.wrapping_neg(),         // CSNEG
+            }),
             None => None,
         };
+        let res = res.map(|v| if sf { v } else { v & 0xFFFF_FFFF });
         regs.set_x(rd(w), Value::from(res));
         return Control::Next;
     }
 
     // --- 乘加/乘减（MADD/MSUB，仅 64 位）---
-    if w & 0xFFE0_8000 == 0x9B00_0000 || w & 0xFFE0_8000 == 0x9B00_8000 {
+    if matches!(w & 0xFFE0_8000, 0x9B00_0000 | 0x9B00_8000 | 0x1B00_0000 | 0x1B00_8000) {
+        let sf = (w >> 31) & 1 == 1;
         let sub = (w >> 15) & 1 == 1;
         let ra = (w >> 10) & 0x1F;
         let (a, b, c) = (
@@ -626,6 +657,7 @@ pub fn step(img: &ElfImage, mem: &mut Memory, regs: &mut Regs, pc: u64) -> Contr
             }
             _ => None,
         };
+        let res = res.map(|v| if sf { v } else { v & 0xFFFF_FFFF });
         regs.set_x(rd(w), Value::from(res));
         return Control::Next;
     }
@@ -635,6 +667,17 @@ pub fn step(img: &ElfImage, mem: &mut Memory, regs: &mut Regs, pc: u64) -> Contr
     // 而置未知只损失知识，绝不凭空造值。
     regs.set_x(rd(w), Value::Unknown);
     Control::Next
+}
+
+/// 32 位语义：把值零扩展到 64 位（AArch64 的 W 寄存器写入会清高 32 位）。
+fn zext32(v: Value) -> Value {
+    match v.get() {
+        Some(x) => Value::Known(x & 0xFFFF_FFFF),
+        None => match v {
+            Value::Unknown => Value::Unknown,
+            other => Value::Op(Op::And, std::rc::Rc::new(other), std::rc::Rc::new(Value::Known(0xFFFF_FFFF))),
+        },
+    }
 }
 
 #[cfg(test)]
