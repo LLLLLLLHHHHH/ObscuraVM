@@ -7,6 +7,7 @@ pub mod classify;
 pub mod detect;
 pub mod dispatch;
 pub mod interproc;
+pub mod islands;
 pub mod linearize;
 pub mod prologue;
 pub mod reachable;
