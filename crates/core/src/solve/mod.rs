@@ -32,6 +32,11 @@ pub struct Outcome {
     pub stops: Vec<(u64, StopReason)>,
     /// 是否撞上预算
     pub exhausted: bool,
+    /// 探索是否**完整**：没有路径被步数上限截断、也没有状态被丢弃。
+    ///
+    /// 只有完整的探索才能据"某站点只出现一个目标"下结论——否则可能只是
+    /// 另一条分支还没跑到（分叉后的常见情况）。
+    pub complete: bool,
     /// 站点 → 该站点处 BR 寄存器的**值**（含符号表达式）。
     /// 常量已在 `targets` 里；这里保留符号形态，供过程间代入使用。
     pub br_values: std::collections::BTreeMap<u64, Value>,
@@ -68,7 +73,7 @@ pub fn is_instruction_address(img: &ElfImage, target: u64) -> bool {
 }
 
 pub fn run(img: &ElfImage, entry: u64, budget: Budget) -> Outcome {
-    let mut out = Outcome::default();
+    let mut out = Outcome { complete: true, ..Default::default() };
 
     let mut regs = Regs::default();
     regs.sp = Value::Known(mem::STACK_BASE);
@@ -85,6 +90,8 @@ pub fn run(img: &ElfImage, entry: u64, budget: Budget) -> Outcome {
     while let Some((mut pc, mut regs, mut memory, mut stack)) = work.pop_front() {
         if out.states >= budget.max_states {
             out.exhausted = true;
+            // 还有状态没跑完：任何"唯一目标"的结论都不再可靠
+            out.complete = false;
             break;
         }
         out.states += 1;
@@ -164,6 +171,11 @@ pub fn run(img: &ElfImage, entry: u64, budget: Budget) -> Outcome {
                     break;
                 }
             }
+        }
+        // 循环因步数上限退出（而不是 break）：这条路径被截断，
+        // 它没走到的分支不能当作"不存在"。
+        if path_steps >= budget.max_steps {
+            out.complete = false;
         }
     }
     out

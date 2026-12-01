@@ -627,19 +627,39 @@ pub fn step(img: &ElfImage, mem: &mut Memory, regs: &mut Regs, pc: u64) -> Contr
         // 条件码在 bit 15-12；早先误用 w & 0xF（那是 Rd 的低 4 位），
         // 会把 LS/GT 之类的错码当成真条件，导致选错手臂。
         let taken = cond_holds((w >> 12) & 0xF, regs.flags);
-        let res = match taken {
-            Some(true) => regs.read_rn(rn(w)).get(),
-            Some(false) => regs.x(rm(w)).get().map(|v| match (op, o2) {
-                (false, false) => v,                      // CSEL
-                (false, true) => v.wrapping_add(1),       // CSINC
-                (true, false) => !v,                      // CSINV
-                (true, true) => v.wrapping_neg(),         // CSNEG
-            }),
-            None => None,
+        let arm = |v: u64| -> u64 {
+            let v = match (op, o2) {
+                (false, false) => v,                // CSEL
+                (false, true) => v.wrapping_add(1), // CSINC
+                (true, false) => !v,                // CSINV
+                (true, true) => v.wrapping_neg(),   // CSNEG
+            };
+            if sf { v } else { v & 0xFFFF_FFFF }
         };
-        let res = res.map(|v| if sf { v } else { v & 0xFFFF_FFFF });
-        regs.set_x(rd(w), Value::from(res));
-        return Control::Next;
+        match taken {
+            Some(true) => {
+                regs.set_x(rd(w), regs.read_rn(rn(w)));
+                return Control::Next;
+            }
+            Some(false) => {
+                if let Some(v) = regs.x(rm(w)).get() {
+                    regs.set_x(rd(w), Value::Known(arm(v)));
+                } else {
+                    regs.set_x(rd(w), Value::Unknown);
+                }
+                return Control::Next;
+            }
+            None => {
+                // 条件未知：**不猜**。
+                //
+                // 曾尝试分叉（两条手臂各走一条路径），默认预算下分叉会让状态翻倍、
+                // 迅速撞上状态上限，导致"另一条手臂没跑到"被误当成"不存在"——
+                // 实测冲突从 1 升到 23。要正确分叉必须保证探索完整，代价是几乎
+                // 所有派发器都超出预算，解出数反而从 277 掉到 188。故维持置未知。
+                regs.set_x(rd(w), Value::Unknown);
+                return Control::Next;
+            }
+        }
     }
 
     // --- 乘加/乘减（MADD/MSUB，仅 64 位）---
