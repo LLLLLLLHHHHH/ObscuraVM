@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 import ctypes
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import _ffi
@@ -237,6 +237,7 @@ class Diagnose:
     resolved: int
     stops: dict[str, int]
     values: dict[str, int]
+    causes: dict[str, int] = field(default_factory=dict)
 
     @property
     def unresolved(self) -> int:
@@ -260,6 +261,15 @@ def diagnose(img: Image, deep: bool = False) -> Diagnose:
             "block_start_is_data": int(out.stops_block_is_data),
             "budget_or_loop": int(out.stops_budget_or_loop),
             "other": int(out.stops_other),
+        },
+        causes={
+            "runtime_base": int(out.cause_runtime_base),
+            "unknown_select": int(out.cause_unknown_select),
+            "no_def": int(out.cause_no_def),
+            "arith": int(out.cause_arith),
+            "table_index": int(out.cause_table_index),
+            "engine_gap": int(out.cause_engine_gap),
+            "other": int(out.cause_other),
         },
         values={
             "constant": int(out.values_constant),

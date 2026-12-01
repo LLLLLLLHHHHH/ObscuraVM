@@ -30,6 +30,8 @@ pub struct Report {
     pub stops: BTreeMap<String, usize>,
     /// BR 处的值形态 → 站点数
     pub values: BTreeMap<String, usize>,
+    /// 未解站点的**成因** → 站点数（区分"能救"与"静态无解"）
+    pub causes: BTreeMap<String, usize>,
 }
 
 impl Report {
@@ -103,6 +105,9 @@ pub fn diagnose(img: &ElfImage, deep: bool) -> Report {
             _ => "unknown",
         };
         *out.values.entry(form.to_string()).or_default() += 1;
+
+        let cause = super::cause::classify(img, s.br);
+        *out.causes.entry(cause.to_string()).or_default() += 1;
     }
 
     out

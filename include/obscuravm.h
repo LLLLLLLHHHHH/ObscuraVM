@@ -178,6 +178,34 @@ typedef struct ObscuraDiagnose {
     uint32_t values_entry_register;
     uint32_t values_expression;
     uint32_t values_unknown;
+    /**
+     * 未解成因：基址是运行期指针（静态无解，需动态）
+     */
+    uint32_t cause_runtime_base;
+    /**
+     * 未解成因：条件选择的条件未知
+     */
+    uint32_t cause_unknown_select;
+    /**
+     * 未解成因：块内没有定义（目标由调用方给出）
+     */
+    uint32_t cause_no_def;
+    /**
+     * 未解成因：算术合成但操作数未知
+     */
+    uint32_t cause_arith;
+    /**
+     * 未解成因：表派发但索引未知
+     */
+    uint32_t cause_table_index;
+    /**
+     * 未解成因：地址可算却未解（引擎缺口）
+     */
+    uint32_t cause_engine_gap;
+    /**
+     * 未解成因：其它
+     */
+    uint32_t cause_other;
 } ObscuraDiagnose;
 
 /**

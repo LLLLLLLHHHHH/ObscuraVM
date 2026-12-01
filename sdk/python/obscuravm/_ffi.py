@@ -117,6 +117,13 @@ class ObscuraDiagnose(ctypes.Structure):
         ("values_entry_register", ctypes.c_uint32),
         ("values_expression", ctypes.c_uint32),
         ("values_unknown", ctypes.c_uint32),
+        ("cause_runtime_base", ctypes.c_uint32),
+        ("cause_unknown_select", ctypes.c_uint32),
+        ("cause_no_def", ctypes.c_uint32),
+        ("cause_arith", ctypes.c_uint32),
+        ("cause_table_index", ctypes.c_uint32),
+        ("cause_engine_gap", ctypes.c_uint32),
+        ("cause_other", ctypes.c_uint32),
     ]
 
 

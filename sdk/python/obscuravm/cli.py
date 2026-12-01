@@ -53,6 +53,10 @@ def _cmd_diagnose(args: argparse.Namespace) -> int:
     for k, v in d.stops.items():
         if v:
             print(f"  {k:<20} {v}")
+    print("causes      :")
+    for k, v in d.causes.items():
+        if v:
+            print(f"  {k:<16} {v}")
     print("br values   :")
     for k, v in d.values.items():
         if v:

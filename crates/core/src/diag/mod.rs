@@ -3,6 +3,7 @@
 //! 规则：对外函数一律返回 `Result<T, Refusal>`，不 panic。
 //! 批量操作返回「结果 + 拒绝列表」——部分成功是常态。
 
+pub mod cause;
 pub mod diagnose;
 
 use std::fmt;

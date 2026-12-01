@@ -1052,6 +1052,20 @@ pub struct ObscuraDiagnose {
     pub values_entry_register: u32,
     pub values_expression: u32,
     pub values_unknown: u32,
+    /// 未解成因：基址是运行期指针（静态无解，需动态）
+    pub cause_runtime_base: u32,
+    /// 未解成因：条件选择的条件未知
+    pub cause_unknown_select: u32,
+    /// 未解成因：块内没有定义（目标由调用方给出）
+    pub cause_no_def: u32,
+    /// 未解成因：算术合成但操作数未知
+    pub cause_arith: u32,
+    /// 未解成因：表派发但索引未知
+    pub cause_table_index: u32,
+    /// 未解成因：地址可算却未解（引擎缺口）
+    pub cause_engine_gap: u32,
+    /// 未解成因：其它
+    pub cause_other: u32,
 }
 
 /// 诊断：跑完整阶梯，统计"没解出的为什么"。
@@ -1096,6 +1110,15 @@ pub unsafe extern "C" fn obscuravm_diagnose(
         values_entry_register: n(&report.values, "entry_register"),
         values_expression: n(&report.values, "expression"),
         values_unknown: n(&report.values, "unknown"),
+        cause_runtime_base: n(&report.causes, "加载：基址是运行期指针（需动态）")
+            + n(&report.causes, "加载：槽位在文件里为空（运行期写入）")
+            + n(&report.causes, "加载：地址未映射（需动态）"),
+        cause_unknown_select: n(&report.causes, "条件选择（条件未知）"),
+        cause_no_def: n(&report.causes, "无块内定义（目标由调用方给出）"),
+        cause_arith: n(&report.causes, "算术合成（操作数未知）"),
+        cause_table_index: n(&report.causes, "加载：表派发但索引未知"),
+        cause_engine_gap: n(&report.causes, "加载：地址可算却未解（引擎缺口）"),
+        cause_other: n(&report.causes, "其它定义"),
     };
     OBSCURA_OK
 }
