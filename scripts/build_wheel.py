@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -34,7 +35,9 @@ def build_native() -> Path:
         check=True,
     )
     for name in LIB_NAMES:
-        candidate = ROOT / "target" / "release" / name
+        # 尊重 CARGO_TARGET_DIR：目标目录被别的进程占用时可换目录构建
+        target_dir = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
+        candidate = target_dir / "release" / name
         if candidate.exists():
             return candidate
     raise SystemExit("native library not found in target/release")
