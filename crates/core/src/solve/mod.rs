@@ -3,9 +3,10 @@
 //! **不做完整符号执行**。值只有常量、入口符号、二元表达式、未知四种；未知即停止。
 //! 这足以覆盖 CFF 派发器（目标由常量算出），又不引入表达式爆炸。
 //!
-//! 追踪从一个入口出发，跟随直接跳转、按已知标志走条件分支、跟进直接调用，收集每个 `BR`
-//! 的目标。一个站点只有在**所有到达它的路径都算出同一个目标、且探索完整**时才算解出——
-//! 判据在 [`Outcome::resolved`]，不在收集时。
+//! 追踪从一个入口出发，跟随直接跳转（含已解出的 `BR` 目标）、按已知标志走条件分支；
+//! 直接调用不跟进（`step` 已按调用约定清调用者寄存器）。收集每个 `BR` 的目标。一个站点
+//! 只有在**所有到达它的路径都算出同一个目标、且探索完整**时才算解出——判据在
+//! [`Outcome::resolved`]，不在收集时。
 
 pub mod exec;
 pub mod expr;
@@ -156,17 +157,16 @@ pub fn run(img: &ElfImage, entry: u64, budget: Budget) -> Outcome {
                 // 目标——派发器的目标寄存器通常是被调者保存的或调用后重算的。
                 Control::Next => path.pc = pc + 4,
                 Control::Jump(t) => {
-                    if is_br {
-                        if is_instruction_address(img, t) {
-                            out.targets.entry(pc).or_default().insert(t);
-                        } else {
-                            out.stops.push((pc, StopReason::InvalidTarget));
-                        }
-                        break;
-                    }
                     if !is_instruction_address(img, t) {
                         out.stops.push((pc, StopReason::InvalidTarget));
                         break;
+                    }
+                    if is_br {
+                        out.targets.entry(pc).or_default().insert(t);
+                        // 记录目标后**继续沿目标走**：派发器可以嵌套（解出一个 `br` 之后
+                        // 落进去的块里还有下一个派发器），停在第一个 `br` 会让链后面的站点
+                        // 永远不可达——实测样本上这类站点占丢解的大头。
+                        // 循环由 `path.seen` 与步数预算兜住，不会无限跟。
                     }
                     path.pc = t;
                 }
@@ -253,6 +253,27 @@ mod tests {
         let out = run(&im2, BASE, Budget::default());
         // 落空路径设 x1=0（非法目标）→ InvalidTarget，不应误判为已解
         assert_eq!(out.resolved(BASE + 12), None);
+    }
+
+    #[test]
+    fn follows_a_resolved_br_into_the_next_dispatcher() {
+        // 0x1000: movz x1, #0x1010 ; br x1 -> 0x1010（第一层派发器）
+        // 0x1010: movz x2, #0x1020 ; br x2 -> 0x1020（第二层）
+        // 第一个 br 解出后必须继续跟进，否则第二个站点永远不可达。
+        let im = image(&[
+            0xD282_0201, // 0x1000 movz x1, #0x1010
+            0xD61F_0020, // 0x1004 br x1
+            0xD503_201F, // 0x1008 nop
+            0xD503_201F, // 0x100c nop
+            0xD282_0402, // 0x1010 movz x2, #0x1020
+            0xD61F_0040, // 0x1014 br x2
+            0xD503_201F, // 0x1018 nop
+            0xD503_201F, // 0x101c nop
+            0xD503_201F, // 0x1020 nop
+        ]);
+        let out = run(&im, BASE, Budget::default());
+        assert_eq!(out.resolved(BASE + 4), Some(BASE + 0x10));
+        assert_eq!(out.resolved(BASE + 0x14), Some(BASE + 0x20));
     }
 
     #[test]
