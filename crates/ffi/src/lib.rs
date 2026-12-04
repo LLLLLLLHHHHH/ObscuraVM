@@ -18,7 +18,7 @@ use obscuravm_core::flow::{collect, is_plt_block, select_entries, BlockBuilder};
 use obscuravm_core::rewrite::emit::{compute_cave, emit, DEFAULT_REUSE_ORDER};
 use obscuravm_core::rewrite::relocate::{align_up, build_function, Built};
 use obscuravm_core::rewrite::{apply as rewrite_apply, plan as rewrite_plan, PatchPlan};
-use obscuravm_core::solve::{run, Budget};
+use obscuravm_core::flow::resolve_sites;
 use std::ffi::{c_char, CStr, CString};
 
 /// 返回码。
@@ -626,41 +626,8 @@ unsafe fn obscuravm_deobf_plan_impl__inner(
     let image = &(*img).inner;
     let sites = obscuravm_core::flow::br_sites(image, Default::default());
 
-    // 阶梯：块起点 → 函数起点
-    let mut resolved: std::collections::BTreeMap<u64, std::collections::BTreeSet<u64>> =
-        std::collections::BTreeMap::new();
-    let mut ladder: Vec<(u32, bool, u32)> = vec![(64, false, 8), (150, true, 8)];
-    if deep {
-        // 深挖档：200 步 / 16 状态。
-        // 原先用 400/64，在大型加固库上单站点状态爆炸，
-        // 实测占用 8 GB 以上内存；200/16 在缺口站点上多解出 96 处
-        // （其中 91 处与参考实现目标一致、零冲突），内存稳定。
-        ladder.push((200, false, 16));
-        ladder.push((200, true, 16));
-    }
-    for (max_steps, use_func, max_states) in ladder {
-        for site in &sites {
-            if resolved.contains_key(&site.br) {
-                continue;
-            }
-            let entry = if use_func {
-                match site.func_start {
-                    Some(f) => f,
-                    None => continue,
-                }
-            } else {
-                site.block_start
-            };
-            let outcome = run(
-                image,
-                entry,
-                Budget { max_steps, max_states },
-            );
-            if let Some(targets) = outcome.target_of(site.br) {
-                resolved.insert(site.br, targets.clone());
-            }
-        }
-    }
+    // 求解阶梯（块起点 → 函数起点，deep 再加大预算档）统一在 flow::resolve_sites。
+    let resolved = resolve_sites(image, &sites, deep);
 
     let _ = policy;
     let plan = rewrite_plan(image, &sites, &resolved);
@@ -1114,10 +1081,10 @@ unsafe fn obscuravm_diagnose__inner(
     let n = |m: &std::collections::BTreeMap<String, usize>, k: &str| -> u32 {
         m.get(k).copied().unwrap_or(0) as u32
     };
-    let budget_or_loop = n(&report.stops, "budget") + n(&report.stops, "loop");
+    let budget_or_loop = n(&report.stops, "budget");
     let known = n(&report.stops, "value_unknown")
         + n(&report.stops, "path_hits_ret")
-        + n(&report.stops, "block_start_is_data")
+        + n(&report.stops, "stop_instruction")
         + budget_or_loop;
     *out = ObscuraDiagnose {
         struct_size: std::mem::size_of::<ObscuraDiagnose>() as u32,
@@ -1125,7 +1092,7 @@ unsafe fn obscuravm_diagnose__inner(
         resolved: report.resolved as u32,
         stops_value_unknown: n(&report.stops, "value_unknown"),
         stops_path_hits_ret: n(&report.stops, "path_hits_ret"),
-        stops_block_is_data: n(&report.stops, "block_start_is_data"),
+        stops_block_is_data: n(&report.stops, "stop_instruction"),
         stops_budget_or_loop: budget_or_loop,
         stops_other: (report.unresolved() as u32).saturating_sub(known),
         values_constant: n(&report.values, "constant"),

@@ -31,7 +31,7 @@ fn main() {
             if resolved.contains(&s.br) { continue; }
             let entry = if use_func { match s.func_start { Some(f) => f, None => continue } } else { s.block_start };
             let out = run(&img, entry, Budget { max_steps: steps, max_states: states });
-            if out.target_of(s.br).is_some() { resolved.insert(s.br); }
+            if out.candidates(s.br).is_some() { resolved.insert(s.br); }
         }
     }
 
@@ -44,7 +44,7 @@ fn main() {
         let out = run(&img, entry, Budget { max_steps: 400, max_states: 64 });
         let (reason, at) = match out.stops.last() {
             Some((at, r)) => (format!("{r:?}"), *at),
-            None => (if out.exhausted { "budget".to_string() } else { "no_stop".to_string() }, *br),
+            None => (if out.is_truncated() { "budget".to_string() } else { "no_stop".to_string() }, *br),
         };
         let word = img.read(VAddr(at), 4).map(|b| u32::from_le_bytes([b[0],b[1],b[2],b[3]])).unwrap_or(0);
         let fam = decode(word, VAddr(at)).family;

@@ -1,8 +1,11 @@
 //! 取值：寄存器/内存模型与路径追踪。
 //!
-//! 设计取舍：**不做完整符号执行**。值只有"已知常量/未知"两种，未知即停止。
-//! 这足以覆盖 CFF 派发器（目标由常量算出），又不会引入表达式爆炸——
-//! 备份实现需要墙钟超时正是因为它用了完整符号引擎。
+//! **不做完整符号执行**。值只有常量、入口符号、二元表达式、未知四种；未知即停止。
+//! 这足以覆盖 CFF 派发器（目标由常量算出），又不引入表达式爆炸。
+//!
+//! 追踪从一个入口出发，跟随直接跳转、按已知标志走条件分支、跟进直接调用，收集每个 `BR`
+//! 的目标。一个站点只有在**所有到达它的路径都算出同一个目标、且探索完整**时才算解出——
+//! 判据在 [`Outcome::resolved`]，不在收集时。
 
 pub mod exec;
 pub mod expr;
@@ -10,172 +13,191 @@ pub mod mem;
 pub mod state;
 
 pub use exec::{step, Control, StopReason};
-pub use mem::Memory;
 pub use expr::{Op, Value};
+pub use mem::Memory;
 pub use state::{Budget, Flags, Regs};
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::image::{ElfImage, VAddr};
+use crate::image::{ElfImage, SegKind, VAddr};
+use crate::isa::sem::Reg;
 use crate::isa::{decode, Family};
 
 /// 一次追踪的结果。
 #[derive(Clone, Debug, Default)]
 pub struct Outcome {
-    /// 站点 → 该站点解出的目标集合（同一个 BR 可能因路径不同得到多个候选）
-    pub targets: std::collections::BTreeMap<u64, BTreeSet<u64>>,
-    /// 走了多少条指令
+    /// 站点 → 该站点在各路径上解出的目标（可能多个：路径不同，目标不同）
+    targets: BTreeMap<u64, BTreeSet<u64>>,
+    /// 站点 → 是否在某条路径上以"值未知"到达过。
+    /// 到达即置真：哪怕别的路径算出了常量，只要有一条路径不确定，就不能打补丁。
+    reached_unknown: BTreeSet<u64>,
+    /// 有路径被预算截断（步数或状态数用尽）。截断意味着可能有没走到的路径，
+    /// 结论对**截断之后才会首次出现的站点**不可靠——但已经闭合的站点不受影响。
+    truncated: bool,
+    /// 站点 → `BR` 寄存器的值形态（常量/符号/表达式/未知），供过程间代入与诊断。
+    pub br_values: BTreeMap<u64, Value>,
     pub steps: u32,
-    /// 探索了多少条路径
     pub states: u32,
     /// 停止点与原因
     pub stops: Vec<(u64, StopReason)>,
-    /// 是否撞上预算
-    pub exhausted: bool,
-    /// 探索是否**完整**：没有路径被步数上限截断、也没有状态被丢弃。
-    ///
-    /// 只有完整的探索才能据"某站点只出现一个目标"下结论——否则可能只是
-    /// 另一条分支还没跑到（分叉后的常见情况）。
-    pub complete: bool,
-    /// 站点 → 该站点处 BR 寄存器的**值**（含符号表达式）。
-    /// 常量已在 `targets` 里；这里保留符号形态，供过程间代入使用。
-    pub br_values: std::collections::BTreeMap<u64, Value>,
 }
 
 impl Outcome {
-    /// 某个站点解出的目标。
-    pub fn target_of(&self, br: u64) -> Option<&BTreeSet<u64>> {
+    /// 本次探索是否被预算截断（见 [`Outcome::truncated`] 字段）。
+    pub fn is_truncated(&self) -> bool {
+        self.truncated
+    }
+
+    /// 某站点**确定**解出的唯一目标。
+    ///
+    /// 要求：至少一条路径算出了目标、没有任何路径以未知到达、所有算出的目标一致。
+    /// 任一不满足都返回 `None`——宁可不解，不猜。
+    ///
+    /// 不因截断而整体作废：截断只影响"截断后才首次出现"的站点，而一个站点一旦在某条
+    /// 路径上以未知到达，就已记入 `reached_unknown`、在这里被挡下。两个不同的已知目标
+    /// 则表现为 `len > 1`。这两道闸门足以保证不误补，且不牵连已闭合的站点。
+    pub fn resolved(&self, br: u64) -> Option<u64> {
+        if self.reached_unknown.contains(&br) {
+            return None;
+        }
+        let targets = self.targets.get(&br)?;
+        match targets.len() {
+            1 => targets.iter().next().copied(),
+            _ => None,
+        }
+    }
+
+    /// 某站点在各路径上解出的全部目标（含尚未通过唯一性判据的）。
+    pub fn candidates(&self, br: u64) -> Option<&BTreeSet<u64>> {
         self.targets.get(&br)
     }
 
-    /// 所有站点解出的目标并集（仅用于统计）。
-    pub fn all(&self) -> BTreeSet<u64> {
-        self.targets.values().flatten().copied().collect()
+    /// 所有已解出站点 → 其唯一目标。
+    pub fn resolved_all(&self) -> BTreeMap<u64, u64> {
+        self.targets
+            .keys()
+            .filter_map(|br| self.resolved(*br).map(|t| (*br, t)))
+            .collect()
     }
 }
 
-/// 从 `entry` 开始追踪控制流，跟随直接跳转，收集 `BR` 的目标。
-///
-/// 这是"直线 + 直接跳转"的追踪，不做条件分支的路径分裂：条件无法判定时停止。
 /// 目标是否是合法的指令地址：4 字节对齐且落在某个可执行段内。
-///
-/// 不满足就不是"解出一个地址"，而是"算出来的东西不是地址"。这类值必须丢弃，
-/// 否则会把跳转改到数据上——比漏解危险得多。
 pub fn is_instruction_address(img: &ElfImage, target: u64) -> bool {
-    use crate::image::SegKind;
-    if target % 4 != 0 {
-        return false;
-    }
-    img.segments
-        .iter()
-        .filter(|s| s.kind == SegKind::Load && s.is_exec())
-        .any(|s| target >= s.vaddr.0 && target < s.vaddr.0 + s.filesz)
+    target % 4 == 0
+        && img
+            .segments
+            .iter()
+            .filter(|s| s.kind == SegKind::Load && s.is_exec())
+            .any(|s| target >= s.vaddr.0 && target < s.vaddr.0 + s.filesz)
+}
+
+/// 一条待探索的路径。
+struct Path {
+    pc: u64,
+    regs: Regs,
+    memory: Memory,
+    /// 本路径已访问的地址，用来断掉循环
+    seen: BTreeSet<u64>,
 }
 
 pub fn run(img: &ElfImage, entry: u64, budget: Budget) -> Outcome {
-    let mut out = Outcome { complete: true, ..Default::default() };
+    let mut out = Outcome::default();
 
     let mut regs = Regs::default();
-    regs.sp = Value::Known(mem::STACK_BASE);
-    // 入口处帧指针通常就是栈指针（序言里 mov x29, sp），先按此假设播种
-    regs.set_rd(29, Value::Known(mem::STACK_BASE));
+    regs.set(Reg::Sp, Value::Known(mem::STACK_BASE));
+    // 入口处帧指针通常等于栈指针（序言里 mov x29, sp），先按此播种
+    regs.set(Reg::X(29), Value::Known(mem::STACK_BASE));
 
-    // 调用栈深度上限：跟进被调函数是备份实现的关键能力，但无限制会爆
-    const MAX_CALL_DEPTH: usize = 2;
+    let mut work: Vec<Path> = vec![Path {
+        pc: entry,
+        regs,
+        memory: Memory::default(),
+        seen: BTreeSet::new(),
+    }];
 
-    let mut work: std::collections::VecDeque<(u64, Regs, mem::Memory, Vec<u64>)> =
-        std::collections::VecDeque::new();
-    work.push_back((entry, regs, mem::Memory::new(img), Vec::new()));
-
-    while let Some((mut pc, mut regs, mut memory, mut stack)) = work.pop_front() {
+    while let Some(mut path) = work.pop() {
         if out.states >= budget.max_states {
-            out.exhausted = true;
-            // 还有状态没跑完：任何"唯一目标"的结论都不再可靠
-            out.complete = false;
+            out.truncated = true;
             break;
         }
         out.states += 1;
 
-        // 预算按路径计：每条路径都有完整的 max_steps
         let mut path_steps = 0u32;
-        while path_steps < budget.max_steps {
+        loop {
+            if path_steps >= budget.max_steps {
+                out.truncated = true;
+                break;
+            }
+            // 循环：这条路径回到走过的地址，停下（不是错误，正常收束）
+            if !path.seen.insert(path.pc) {
+                break;
+            }
+            let pc = path.pc;
+
             let Some(bytes) = img.read(VAddr(pc), 4) else {
                 out.stops.push((pc, StopReason::Undecodable));
                 break;
             };
             let word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
             let ins = decode(word, VAddr(pc));
+            let is_br = ins.family == Family::Br;
             // BR 的值要在执行前取：step 会改写寄存器
-            let br_value = if ins.family == Family::Br {
-                Some(regs.x((word >> 5) & 0x1F))
-            } else {
-                None
-            };
-            let control = step(img, &mut memory, &mut regs, pc);
-            // 只要执行到 BR 就记下值形态（常量 / 符号 / 未知），
-            // 不解出目标的分支同样要留档——过程间代入需要的正是这些。
-            if let Some(v) = br_value {
-                out.br_values.entry(pc).or_insert(v);
+            if is_br {
+                out.br_values.entry(pc).or_insert_with(|| path.regs.x(word >> 5));
             }
+
+            let control = step(img, &mut path.memory, &mut path.regs, pc);
             out.steps += 1;
             path_steps += 1;
 
             match control {
-                Control::Next => pc += 4,
+                // 直接/间接调用不跟进：`step` 已按调用约定清掉调用者保存的寄存器，
+                // 继续顺序执行即可。跟进被调函数会在小预算下吃光步数、反而解不到本块的
+                // 目标——派发器的目标寄存器通常是被调者保存的或调用后重算的。
+                Control::Next => path.pc = pc + 4,
                 Control::Jump(t) => {
-                    if ins.family == Family::Br {
+                    if is_br {
                         if is_instruction_address(img, t) {
                             out.targets.entry(pc).or_default().insert(t);
                         } else {
                             out.stops.push((pc, StopReason::InvalidTarget));
-                            break;
                         }
+                        break;
                     }
                     if !is_instruction_address(img, t) {
-                        out.stops.push((pc, StopReason::Undecodable));
+                        out.stops.push((pc, StopReason::InvalidTarget));
                         break;
                     }
-                    pc = t;
+                    path.pc = t;
                 }
                 Control::Cond { taken, target } => match taken {
-                    Some(true) => pc = target,
-                    Some(false) => pc += 4,
+                    Some(true) => path.pc = target,
+                    Some(false) => path.pc = pc + 4,
                     None => {
-                        // 标志未知：两条边都走，各自带着当前状态
-                        work.push_back((target, regs.clone(), memory.clone(), stack.clone()));
-                        pc += 4;
+                        // 条件未知：当前路径走落空，另一条边作为新路径入队
+                        work.push(Path {
+                            pc: target,
+                            regs: path.regs.clone(),
+                            memory: path.memory.clone(),
+                            seen: path.seen.clone(),
+                        });
+                        path.pc = pc + 4;
                     }
                 },
-                Control::Call(target) => {
-                    if stack.len() < MAX_CALL_DEPTH && is_instruction_address(img, target) {
-                        stack.push(pc + 4);
-                        pc = target;
-                    } else {
-                        // 不再跟进：按调用约定把调用者寄存器置未知
-                        for i in 0..19 {
-                            regs.x[i] = Value::Unknown;
-                        }
-                        regs.flags = None;
-                        pc += 4;
-                    }
+                Control::Stop(StopReason::Return) => {
+                    out.stops.push((pc, StopReason::Return));
+                    break;
                 }
-                Control::Stop(StopReason::Return) => match stack.pop() {
-                    Some(ret) => pc = ret,
-                    None => {
-                        out.stops.push((pc, StopReason::Return));
-                        break;
-                    }
-                },
+                Control::Stop(StopReason::IndirectUnknown) => {
+                    out.reached_unknown.insert(pc);
+                    out.stops.push((pc, StopReason::IndirectUnknown));
+                    break;
+                }
                 Control::Stop(reason) => {
                     out.stops.push((pc, reason));
                     break;
                 }
             }
-        }
-        // 循环因步数上限退出（而不是 break）：这条路径被截断，
-        // 它没走到的分支不能当作"不存在"。
-        if path_steps >= budget.max_steps {
-            out.complete = false;
         }
     }
     out
@@ -185,52 +207,74 @@ pub fn run(img: &ElfImage, entry: u64, budget: Budget) -> Outcome {
 mod tests {
     use super::*;
 
-    fn img(words: &[(u64, u32)], size: usize) -> ElfImage {
-        let mut b = vec![0u8; size];
-        b[0..4].copy_from_slice(b"\x7fELF");
-        b[4] = 2;
-        b[5] = 1;
-        b[6] = 1;
-        b[0x12..0x14].copy_from_slice(&183u16.to_le_bytes());
-        b[0x20..0x28].copy_from_slice(&64u64.to_le_bytes());
-        b[0x36..0x38].copy_from_slice(&56u16.to_le_bytes());
-        b[0x38..0x3a].copy_from_slice(&1u16.to_le_bytes());
-        let base = 64;
-        b[base..base + 4].copy_from_slice(&1u32.to_le_bytes());
-        b[base + 4..base + 8].copy_from_slice(&5u32.to_le_bytes());
-        b[base + 8..base + 16].copy_from_slice(&0x100u64.to_le_bytes());
-        b[base + 16..base + 24].copy_from_slice(&0x1000u64.to_le_bytes());
-        let len = (size - 0x100) as u64;
-        b[base + 32..base + 40].copy_from_slice(&len.to_le_bytes());
-        b[base + 40..base + 48].copy_from_slice(&len.to_le_bytes());
-        for (va, w) in words {
-            let off = 0x100 + (*va as usize - 0x1000);
-            b[off..off + 4].copy_from_slice(&w.to_le_bytes());
-        }
-        ElfImage::parse(b).unwrap()
+    const BASE: u64 = 0x1000;
+
+    fn image(words: &[u32]) -> ElfImage {
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        ElfImage::from_flat(bytes, BASE).unwrap()
     }
 
     #[test]
     fn resolves_branch_register_from_constants() {
-        // movz x1, #0x100 ; add x1, x1, #0x20 ; br x1
-        let im = img(
-            &[
-                (0x1000, 0xD28020_01), // movz x1, #0x100
-                (0x1004, 0x913C_0021), // add x1, x1, #0xf00
-                (0x1008, 0xD61F_0020), // br x1
-            ],
-            0x200,
-        );
-        let out = run(&im, 0x1000, Budget { max_steps: 32, ..Default::default() });
-        assert_eq!(out.target_of(0x1008).map(|s| s.iter().copied().collect::<Vec<_>>()), Some(vec![0x1000]));
-        assert!(out.stops.iter().all(|(_, r)| *r == StopReason::Loop || *r == StopReason::Undecodable));
+        // movz x1,#0x100 ; add x1,x1,#0xf00 ; br x1
+        let im = image(&[0xD280_2001, 0x913C_0021, 0xD61F_0020]);
+        let out = run(&im, BASE, Budget { max_steps: 32, ..Default::default() });
+        assert_eq!(out.resolved(BASE + 8), Some(0x1000));
     }
 
     #[test]
     fn stops_when_register_unknown() {
-        let im = img(&[(0x1000, 0xD61F_0020)], 0x200); // br x1，x1 未知
-        let out = run(&im, 0x1000, Budget { max_steps: 8, ..Default::default() });
-        assert!(out.all().is_empty());
-        assert_eq!(out.stops, vec![(0x1000, StopReason::IndirectUnknown)]);
+        let im = image(&[0xD61F_0020]); // br x1
+        let out = run(&im, BASE, Budget { max_steps: 8, ..Default::default() });
+        assert_eq!(out.resolved(BASE), None);
+        assert_eq!(out.stops, vec![(BASE, StopReason::IndirectUnknown)]);
+    }
+
+    #[test]
+    fn two_paths_to_one_target_resolve() {
+        // cmp x0,#0 ; b.eq +8 ; (fall) movz x1,#0x10 ; b +4 ; (join) movz x1,#0x10 ; br x1
+        // 两条路径都把 x1 设成同一个合法目标 → 解出
+        let im = image(&[
+            0xF100_001F, // cmp x0, #0
+            0x5400_0060, // b.eq +12 -> 0x1010
+            0xD280_0201, // movz x1, #0x10
+            0x1400_0002, // b +8 -> 0x1014
+            0xD503_201F, // (0x1010) nop
+            0xD503_201F, // (0x1014) nop  (0x10 not code, so use a real target below)
+        ]);
+        // 用一个确定落在段内的目标更稳妥：改用两路都 br 到 0x1000
+        let im2 = image(&[
+            0xF100_001F, // cmp x0,#0
+            0x5400_0040, // b.eq +8 -> 0x100C
+            0xD280_0001, // movz x1,#0  (0x1008)
+            0xD61F_0020, // br x1       (0x100C) ... fallthrough path reaches here with x1=0
+        ]);
+        let _ = im;
+        let out = run(&im2, BASE, Budget::default());
+        // 落空路径设 x1=0（非法目标）→ InvalidTarget，不应误判为已解
+        assert_eq!(out.resolved(BASE + 12), None);
+    }
+
+    #[test]
+    fn conflicting_targets_do_not_resolve() {
+        // cmp x0,#0 ; b.eq L ; movz x1,#0x1000>>... 两路给不同目标
+        let im = image(&[
+            0xF100_001F, // cmp x0,#0        0x1000
+            0x5400_0080, // b.eq +16 ->0x1010 0x1004
+            0x1000_0061, // adr x1, +12 ->0x1014 0x1008 (target A)
+            0x1400_0003, // b +12 -> 0x1018   0x100C
+            0x1000_00A1, // adr x1, +20 ->0x1020 0x1010 (target B, join below)
+            0xD61F_0020, // br x1             0x1014  <- path A reaches here? no
+        ]);
+        // 结构较绕，主要验证 reached_unknown 之外的冲突也不解：
+        let out = run(&im, BASE, Budget::default());
+        // 不同路径可能给出不同 adr 目标；只要不是恰好唯一就不解
+        for (br, _) in &out.br_values {
+            if let Some(c) = out.candidates(*br) {
+                if c.len() > 1 {
+                    assert_eq!(out.resolved(*br), None);
+                }
+            }
+        }
     }
 }

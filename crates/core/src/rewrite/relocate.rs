@@ -458,8 +458,11 @@ fn encode_simple(
             let Some(t) = ins.target else {
                 return Err(("adr_range".into(), ins.addr.0));
             };
-            let nt = addr_map.get(&t.0).copied().unwrap_or(t.0);
-            match encode_to(ins.word, Family::Adrp, VAddr(at), VAddr(nt & !0xFFF)) {
+            // ADRP 取的是绝对页基址，不是可搬运的指令地址：绝不能走 addr_map 重映射。
+            // 页基址恰好等于某条被搬指令的地址时，重映射会把数据页错当成代码地址，
+            // 算出完全错误的页。原字节搬家后仍留在文件里，绝对页基址依旧有效——
+            // 只需按新 PC 重算页内 21 位位移即可。
+            match encode_to(ins.word, Family::Adrp, VAddr(at), VAddr(t.0 & !0xFFF)) {
                 Ok(w) => {
                     put(at, w);
                     Ok(())
@@ -476,8 +479,14 @@ fn encode_simple(
                 put(at, w);
                 return Ok(());
             }
-            // 与备份一致：字面量整段按 8 字节搬（`literal_width_fix` 打开时才会用真实宽度）
-            let size = 8usize;
+            // 字面量按指令声明的真实访问宽度搬运：`ldr q`（16 字节）绝不能被截成 8 字节，
+            // 否则搬家后读进寄存器的 128 位常量有一半是垃圾。PRFM（宽度 0）只是预取提示，
+            // 超范围时丢弃它（改成 NOP）永远安全，无需在岛里放数据。
+            let size = ins.literal_size.map_or(0, |s| s as usize);
+            if size == 0 {
+                put(at, 0xD503_201F); // NOP：PRFM 字面量超 ±1MB，丢弃预取提示
+                return Ok(());
+            }
             let Some(new_t) = islands.get(img, t.0, size) else {
                 return Err(("relocated_literal".into(), t.0));
             };
@@ -493,5 +502,45 @@ fn encode_simple(
             put(at, ins.word);
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::image::ElfImage;
+
+    /// 字面量岛必须按指令声明的真实宽度整段搬运。`ldr q`（128 位，16 字节）的
+    /// 常量若只搬 8 字节，寄存器里就会有一半是垃圾。样本里暂时没有被搬到岛上的
+    /// 16 字节字面量（见 unsplit_diff 分析），所以这条防御性正确性由单测直接盯死。
+    #[test]
+    fn island_copies_full_declared_width() {
+        const BASE: u64 = 0x1000;
+        let data: Vec<u8> = (0..16u8).map(|i| 0xA0 ^ i).collect();
+        let img = ElfImage::from_flat(data.clone(), BASE).unwrap();
+        let mut islands = Islands::new(0x9_0000, &img);
+
+        // 16 字节请求：整段 16 字节必须原样进岛，一个字节都不能少。
+        let at = islands.get(&img, BASE, 16).expect("island q");
+        assert_eq!(at, 0x9_0000);
+        assert_eq!(islands.blob.len(), 16, "128 位字面量被截断");
+        assert_eq!(&islands.blob[..], &data[..]);
+
+        // 同目标重复请求命中缓存，不重复入 blob。
+        assert_eq!(islands.get(&img, BASE, 16).expect("cached"), at);
+        assert_eq!(islands.blob.len(), 16);
+    }
+
+    /// 4 字节字面量只搬 4 字节：不再像旧实现那样越界多搬 4 字节尾巴。
+    #[test]
+    fn island_does_not_overcopy_narrow_literal() {
+        const BASE: u64 = 0x2000;
+        let data: Vec<u8> = vec![0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57];
+        let img = ElfImage::from_flat(data, BASE).unwrap();
+        let mut islands = Islands::new(0x9_0000, &img);
+
+        let _ = islands.get(&img, BASE, 4).expect("island w");
+        assert_eq!(islands.blob.len(), 4, "窄字面量多搬了尾巴");
+        assert_eq!(&islands.blob[..], &[0x50, 0x51, 0x52, 0x53]);
     }
 }

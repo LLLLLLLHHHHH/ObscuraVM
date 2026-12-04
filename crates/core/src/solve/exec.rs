@@ -1,28 +1,27 @@
-//! 单条指令的语义。
+//! 单条指令的求值。
 //!
-//! 覆盖范围是"能决定控制流所需的最小集合"：常量装载、整数加减与位运算、PC 相对取址、
-//! 比较与条件跳转、字面量装载、直接跳转。**不认识的指令一律让结果变未知**，
-//! 未知就停止——不做猜测。
+//! 指令知识全部来自 [`crate::isa::sem`]：这里只把语义 IR 作用到寄存器、标志位与内存上。
+//! 值算不出来就是未知，绝不造值；未建模的指令按 IR 给出的影响上界把相关位置置未知。
+//!
+//! 两条静态分析的常规取舍，写在明处：地址未知的存储不落在被追踪的槽位上；
+//! 被调函数不改写调用者的栈槽。
 
 use crate::image::{ElfImage, VAddr};
+use crate::isa::sem::{self, Addr, BitfieldKind, LoadExt, LogicOp, Mem, MoveKind, Operand, Reg, Sem, Shift};
 use crate::isa::{decode, Family};
 
+use super::expr::{mask, Op, Value};
 use super::mem::Memory;
-use super::expr::{Op, Value};
 use super::state::{Flags, Regs};
 
 /// 一条指令执行后控制流的去向。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Control {
-    /// 继续顺序执行
     Next,
-    /// 直接跳转
+    /// 跳转（直接跳转，或目标已知的 `BR`）
     Jump(u64),
-    /// 条件分支：`taken` 为 None 表示标志未知，两条边都要走
+    /// 条件分支：`taken` 为 None 表示条件未知，两条边都要走
     Cond { taken: Option<bool>, target: u64 },
-    /// 直接调用：跟进被调函数
-    Call(u64),
-    /// 停止（附原因）
     Stop(StopReason),
 }
 
@@ -30,777 +29,549 @@ pub enum Control {
 pub enum StopReason {
     /// `BR` 的目标未知
     IndirectUnknown,
-    /// `RET`
     Return,
-    /// 不支持的指令或无法判定的条件
+    /// 停机类指令（`UDF/BRK/ERET`）或无法定位的 PC 相对目标
     Unsupported,
     /// 读不到指令
     Undecodable,
-    /// 控制流回到已访问过的地址
-    Loop,
-    /// 解出的目标不是合法指令地址（未对齐或落在可执行段外）
+    /// 解出的目标不是合法指令地址
     InvalidTarget,
 }
 
-#[inline]
-fn rd(w: u32) -> u32 {
-    w & 0x1F
-}
-#[inline]
-fn rn(w: u32) -> u32 {
-    (w >> 5) & 0x1F
-}
-#[inline]
-fn rm(w: u32) -> u32 {
-    (w >> 16) & 0x1F
-}
-#[inline]
-fn imm12(w: u32) -> u64 {
-    ((w >> 10) & 0xFFF) as u64
-}
-#[inline]
-fn imm16(w: u32) -> u64 {
-    ((w >> 5) & 0xFFFF) as u64
-}
-#[inline]
-fn hw(w: u32) -> u32 {
-    (w >> 21) & 0x3
+/// 调用会破坏的寄存器：x0..x18 与 x30。
+const CALL_CLOBBER: u32 = 0x4007_FFFF;
+
+fn known(v: u64) -> Value {
+    Value::Known(v)
 }
 
-/// 32 位形式的结果要零扩展；64 位形式原样。
-/// 解位掩码立即数（ARM `DecodeBitMasks`）。返回 None 表示编码非法。
-fn decode_bit_masks(n: bool, immr: u32, imms: u32, sf: bool) -> Option<u64> {
-    let max_len = if sf { 6 } else { 5 };
-    let combined = (u32::from(n) << 6) | (!imms & 0x3F);
-    if combined == 0 {
-        return None;
-    }
-    let len = 31 - combined.leading_zeros();
-    if !(1..=max_len).contains(&len) {
-        return None;
-    }
-    let levels = (1u32 << len) - 1;
-    let s = imms & levels;
-    let r = immr & levels;
-    if s == levels {
-        return None;
-    }
-    let esize = 1u32 << len;
-    let emask: u64 = if esize >= 64 {
-        u64::MAX
-    } else {
-        (1u64 << esize) - 1
+fn cond_holds(code: u32, flags: Option<Flags>) -> Option<bool> {
+    let f = flags?;
+    let base = match code >> 1 {
+        0b000 => f.z,
+        0b001 => f.c,
+        0b010 => f.n,
+        0b011 => f.v,
+        0b100 => f.c && !f.z,
+        0b101 => f.n == f.v,
+        0b110 => f.n == f.v && !f.z,
+        _ => return Some(true), // AL / NV
     };
-    let wmask_bits = if s + 1 >= 64 {
-        u64::MAX
-    } else {
-        (1u64 << (s + 1)) - 1
-    };
-    let mut welem = wmask_bits & emask;
-    if r != 0 {
-        let rot = r % esize;
-        welem = ((welem >> rot) | (welem << (esize - rot))) & emask;
-    }
-    let mut out = 0u64;
-    let mut shift = 0u32;
-    while shift < 64 {
-        out |= welem << shift;
-        shift += esize;
-    }
-    Some(out)
+    Some(if code & 1 == 1 { !base } else { base })
 }
 
-fn alu(op: u32, a: Value, b: Value) -> Value {
-    let symbol = match op {
-        0 => Op::Add,
-        1 => Op::Sub,
-        2 | 5 => Op::And,
-        3 | 6 => Op::Or,
-        _ => Op::Xor,
-    };
-    Value::binop(symbol, a, b)
-}
-
-fn narrow_value(v: Value, sf: bool) -> Value {
+/// `x + y + carry` 的标志位，按指令宽度计算（手册 `AddWithCarry`）。
+fn add_with_carry(x: u64, y: u64, carry: bool, sf: bool) -> Flags {
     if sf {
-        v
+        let (p, c1) = x.overflowing_add(y);
+        let (r, c2) = p.overflowing_add(carry as u64);
+        Flags { n: r >> 63 == 1, z: r == 0, c: c1 || c2, v: ((x ^ r) & (y ^ r)) >> 63 == 1 }
     } else {
-        Value::binop(Op::And, v, Value::Known(0xFFFF_FFFF))
+        let (x, y) = (x as u32, y as u32);
+        let (p, c1) = x.overflowing_add(y);
+        let (r, c2) = p.overflowing_add(carry as u32);
+        Flags { n: r >> 31 == 1, z: r == 0, c: c1 || c2, v: ((x ^ r) & (y ^ r)) >> 31 == 1 }
     }
 }
 
-fn shift_value(v: Value, kind: u32, amount: u32, sf: bool) -> Value {
-    let amount = if sf { amount } else { amount & 0x1F };
-    let op = match kind {
-        0 => Op::Lsl,
-        1 => Op::Lsr,
-        2 => Op::Asr,
-        _ => Op::Ror,
-    };
-    Value::binop(op, narrow_value(v, sf), Value::Known(amount as u64))
-}
-
-fn cond_holds(code: u32, f: Option<Flags>) -> Option<bool> {
-    let f = f?;
-    Some(match code {
-        0b0000 => f.z,                    // EQ
-        0b0001 => !f.z,                   // NE
-        0b0010 => f.c,                    // CS
-        0b0011 => !f.c,                   // CC
-        0b0100 => f.n,                    // MI
-        0b0101 => !f.n,                   // PL
-        0b0110 => f.v,                    // VS
-        0b0111 => !f.v,                   // VC
-        0b1000 => f.c && !f.z,            // HI
-        0b1001 => !f.c || f.z,            // LS
-        0b1010 => f.n == f.v,             // GE
-        0b1011 => f.n != f.v,             // LT
-        0b1100 => !f.z && f.n == f.v,     // GT
-        0b1101 => f.z || f.n != f.v,      // LE
-        _ => true,                        // AL / NV
+fn arith_flags(a: &Value, b: &Value, sub: bool, sf: bool) -> Option<Flags> {
+    let (x, y) = (a.get()?, b.get()?);
+    Some(if sub {
+        add_with_carry(x, !y, true, sf)
+    } else {
+        add_with_carry(x, y, false, sf)
     })
 }
 
-fn flags_sub(a: u64, b: u64) -> Flags {
-    let r = a.wrapping_sub(b);
-    Flags {
-        n: (r as i64) < 0,
-        z: r == 0,
-        c: a >= b,
-        v: ((a ^ b) & (a ^ r)) >> 63 != 0,
+fn logic_flags(result: &Value, sf: bool) -> Option<Flags> {
+    let r = result.get()?;
+    Some(Flags { n: r >> if sf { 63 } else { 31 } & 1 == 1, z: r == 0, c: false, v: false })
+}
+
+/// 对已按宽度收口的值做定长移位。
+fn shifted(v: Value, shift: Shift, amount: u32, sf: bool) -> Value {
+    if amount == 0 {
+        return v;
+    }
+    let bits = if sf { 64 } else { 32 };
+    let n = known(amount as u64);
+    match shift {
+        Shift::Lsl => Value::binop(Op::Lsl, v, n).width(sf),
+        Shift::Lsr => Value::binop(Op::Lsr, v, n),
+        Shift::Asr => Value::binop(Op::Asr, v.sext(bits), n).width(sf),
+        Shift::Ror if sf => Value::binop(Op::Ror, v, n),
+        Shift::Ror => {
+            let low = Value::binop(Op::Lsr, v.clone(), n);
+            let high = Value::binop(Op::Lsl, v, known((bits - amount) as u64));
+            Value::binop(Op::Or, low, high).width(sf)
+        }
     }
 }
 
-fn flags_add(a: u64, b: u64) -> Flags {
-    let r = a.wrapping_add(b);
-    Flags {
-        n: (r as i64) < 0,
-        z: r == 0,
-        c: r < a,
-        v: (!(a ^ b) & (a ^ r)) >> 63 != 0,
+fn operand(regs: &Regs, src: Operand, sf: bool) -> Value {
+    match src {
+        Operand::Imm(v) => known(v),
+        Operand::Shifted { rm, shift, amount } => shifted(regs.get(rm).width(sf), shift, amount as u32, sf),
+        Operand::Extended { rm, extend, shift } => {
+            let v = regs.get(rm);
+            let v = if extend.signed { v.sext(extend.bits as u32) } else { v.zext(extend.bits as u32) };
+            Value::binop(Op::Lsl, v, known(shift as u64)).width(sf)
+        }
     }
 }
 
-fn flags_logic(r: u64) -> Flags {
-    Flags {
-        n: (r as i64) < 0,
-        z: r == 0,
-        c: false,
-        v: false,
+/// 位域搬运（`SBFM/BFM/UBFM`，手册 `BitfieldMove` 的两种情形）。
+fn bitfield(regs: &Regs, sf: bool, kind: BitfieldKind, rd: Reg, rn: Reg, immr: u32, imms: u32) -> Value {
+    let bits = if sf { 64 } else { 32 };
+    let src = regs.get(rn).width(sf);
+    let (field, len, lsb) = if imms >= immr {
+        let len = imms - immr + 1;
+        (Value::binop(Op::Lsr, src, known(immr as u64)).zext(len), len, 0)
+    } else {
+        let len = imms + 1;
+        (src.zext(len), len, bits - immr)
+    };
+    let place = |v: Value| Value::binop(Op::Lsl, v, known(lsb as u64));
+    match kind {
+        BitfieldKind::Unsigned => place(field),
+        BitfieldKind::Signed => place(field.sext(len)),
+        BitfieldKind::Insert => {
+            let hole = !(mask(len) << lsb);
+            let kept = Value::binop(Op::And, regs.get(rd), known(hole));
+            Value::binop(Op::Or, kept, place(field))
+        }
+    }
+    .width(sf)
+}
+
+/// 算出访问地址并完成回写。地址未知返回 `None`（回写照常进行）。
+fn locate(regs: &mut Regs, mem: &Mem) -> Option<u64> {
+    let base = regs.get(mem.base);
+    let offset = |v: &Value, imm: i64| Value::binop(Op::Add, v.clone(), known(imm as u64));
+    let (access, writeback) = match mem.addr {
+        Addr::Offset(imm) => (offset(&base, imm), None),
+        Addr::Pre(imm) => {
+            let moved = offset(&base, imm);
+            (moved.clone(), Some(moved))
+        }
+        Addr::Post(imm) => (base.clone(), Some(offset(&base, imm))),
+        Addr::Index { rm, extend, shift } => {
+            let index = regs.get(rm);
+            let index = if extend.signed { index.sext(extend.bits as u32) } else { index.zext(extend.bits as u32) };
+            let scaled = Value::binop(Op::Lsl, index, known(shift as u64));
+            (Value::binop(Op::Add, base, scaled), None)
+        }
+    };
+    if let Some(v) = writeback {
+        regs.set(mem.base, v);
+    }
+    access.get()
+}
+
+fn load(img: &ElfImage, memory: &Memory, at: Option<u64>, size: u8) -> Value {
+    match at {
+        Some(a) if size <= 8 => memory.read(img, a, size as usize),
+        _ => Value::Unknown,
     }
 }
 
 /// 执行 `pc` 处的一条指令。
-pub fn step(img: &ElfImage, mem: &mut Memory, regs: &mut Regs, pc: u64) -> Control {
+pub fn step(img: &ElfImage, memory: &mut Memory, regs: &mut Regs, pc: u64) -> Control {
     let Some(bytes) = img.read(VAddr(pc), 4) else {
         return Control::Stop(StopReason::Undecodable);
     };
     let w = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
     let ins = decode(w, VAddr(pc));
+    let rt = w & 0x1F;
+    let target = ins.target.map(|t| t.0);
 
-    // --- PC 相对取址 ---
     match ins.family {
-        Family::B => return Control::Jump(ins.target.map_or(pc + 4, |t| t.0)),
+        Family::B => {
+            return target.map_or(Control::Stop(StopReason::Unsupported), Control::Jump);
+        }
         Family::Br => {
-            return match regs.x(rn(w)).get() {
+            return match regs.x(w >> 5).get() {
                 Some(t) => Control::Jump(t),
                 None => Control::Stop(StopReason::IndirectUnknown),
-            }
+            };
         }
-        Family::Bl => {
-            // 不跟进被调函数：预算会被吃掉，且返回后调用者寄存器无法恢复。
-            // 派发器状态通常在 x19+ 这类被调者保存寄存器里，清 x0..x18 即可。
-            for i in 0..19 {
-                regs.x[i] = Value::Unknown;
-            }
-            regs.flags = None;
-            return Control::Next;
-        }
-        Family::Blr => {
-            for i in 0..19 {
-                regs.x[i] = Value::Unknown;
-            }
+        Family::Bl | Family::Blr => {
+            regs.clobber(CALL_CLOBBER);
             regs.flags = None;
             return Control::Next;
         }
         Family::Ret => return Control::Stop(StopReason::Return),
+        Family::Udf | Family::Eret => return Control::Stop(StopReason::Unsupported),
+        Family::Hint => return Control::Next,
         Family::BCond => {
-            let code = w & 0xF;
-            let taken = cond_holds(code, regs.flags);
-            return Control::Cond {
-                taken,
-                target: ins.target.map_or(pc + 4, |t| t.0),
-            };
+            let Some(target) = target else { return Control::Stop(StopReason::Unsupported) };
+            return Control::Cond { taken: cond_holds(w & 0xF, regs.flags), target };
+        }
+        Family::Cbz => {
+            let Some(target) = target else { return Control::Stop(StopReason::Unsupported) };
+            let zero = regs.x(rt).width(w >> 31 == 1).get().map(|v| v == 0);
+            let on_nonzero = w >> 24 & 1 == 1;
+            return Control::Cond { taken: zero.map(|z| z != on_nonzero), target };
+        }
+        Family::Tbz => {
+            let Some(target) = target else { return Control::Stop(StopReason::Unsupported) };
+            let index = (w >> 31) << 5 | (w >> 19 & 0x1F);
+            let set = regs.x(rt).get().map(|v| v >> index & 1 == 1);
+            let on_set = w >> 24 & 1 == 1;
+            return Control::Cond { taken: set.map(|s| s == on_set), target };
         }
         Family::Adr | Family::Adrp => {
-            let Some(t) = ins.target else {
-                return Control::Stop(StopReason::Unsupported);
-            };
-            regs.set_x(rd(w), Value::Known(t.0));
+            let Some(target) = target else { return Control::Stop(StopReason::Unsupported) };
+            regs.set(Reg::or_zr(rt), known(target));
             return Control::Next;
         }
         Family::LdrLiteral => {
-            let Some(t) = ins.target else {
-                return Control::Stop(StopReason::Unsupported);
-            };
-            let size = ins.literal_size.unwrap_or(8) as usize;
-            let signed = w & 0xFF00_0000 == 0x9800_0000;
-            let raw = mem.read(img, t.0, size);
-            let value = match (raw.get(), signed) {
-                (Some(v), true) => Value::Known(((v as u32) as i32) as i64 as u64),
-                _ => raw,
-            };
-            regs.set_x(rd(w), value);
-            return Control::Next;
-        }
-        Family::Hint => return Control::Next,
-        Family::Udf | Family::Eret => return Control::Stop(StopReason::Unsupported),
-        _ => {}
-    }
-
-    // --- 条件跳转（CBZ/CBNZ/TBZ/TBNZ）---
-    if w & 0x7E00_0000 == 0x3400_0000 {
-        let value = regs.x(rd(w));
-        let zero = match value.get() {
-            Some(v) => Some(if (w >> 31) & 1 == 1 { v == 0 } else { (v as u32) == 0 }),
-            None => None,
-        };
-        let is_cbnz = (w >> 24) & 1 == 1;
-        let taken = zero.map(|z| if is_cbnz { !z } else { z });
-        return Control::Cond {
-            taken,
-            target: ins.target.map_or(pc + 4, |t| t.0),
-        };
-    }
-    if w & 0x7E00_0000 == 0x3600_0000 {
-        let bit = ((w >> 26) & 0x20) | ((w >> 19) & 0x1F);
-        let set = regs.x(rd(w)).get().map(|v| (v >> bit) & 1 == 1);
-        let is_tbnz = (w >> 24) & 1 == 1;
-        let taken = set.map(|s| if is_tbnz { s } else { !s });
-        return Control::Cond {
-            taken,
-            target: ins.target.map_or(pc + 4, |t| t.0),
-        };
-    }
-
-    // --- 数据搬运 ---
-    if w & 0x7F80_0000 == 0x5280_0000 {
-        // MOVZ
-        let v = imm16(w) << (hw(w) * 16);
-        regs.set_x(rd(w), Value::Known(v));
-        return Control::Next;
-    }
-    if w & 0x7F80_0000 == 0x1280_0000 {
-        // MOVN
-        let v = !(imm16(w) << (hw(w) * 16));
-        regs.set_x(rd(w), Value::Known(v));
-        return Control::Next;
-    }
-    if w & 0x7F80_0000 == 0x7280_0000 {
-        // MOVK：保留其余位，替换 16 位窗口（目标寄存器是 Rd，不是 Rn）
-        let shift = hw(w) * 16;
-        let mask = 0xFFFFu64 << shift;
-        let cur = regs.x(rd(w));
-        let cleared = Value::binop(Op::And, cur, Value::Known(!mask));
-        let v = Value::binop(Op::Or, cleared, Value::Known((imm16(w) << shift) & mask));
-        regs.set_x(rd(w), v);
-        return Control::Next;
-    }
-
-    // --- 加减（立即数）---
-    if w & 0x7F00_0000 == 0x1100_0000 || w & 0x7F00_0000 == 0x5100_0000 {
-        let sub = w & 0x4000_0000 != 0;
-        let sf = (w >> 31) & 1 == 1;
-        let mut imm = imm12(w);
-        if (w >> 22) & 1 == 1 {
-            imm <<= 12;
-        }
-        let imm = if sf { imm } else { imm & 0xFFFF_FFFF };
-        let a = narrow_value(regs.read_rn(rn(w)), sf);
-        let v = alu(if sub { 1 } else { 0 }, a, Value::Known(imm));
-        regs.set_rd(rd(w), narrow_value(v, sf));
-        return Control::Next;
-    }
-
-    // --- 加减 / 逻辑（寄存器）---
-    let logic_op = match w & 0x7F20_0000 {
-        0x0B00_0000 => Some(0u32), // ADD
-        0x4B00_0000 => Some(1),    // SUB
-        0x0A00_0000 => Some(2),    // AND
-        0x2A00_0000 => Some(3),    // ORR
-        0x4A00_0000 => Some(4),    // EOR
-        0x0A20_0000 => Some(5),    // BIC = a & !b
-        0x2A20_0000 => Some(6),    // ORN = a | !b
-        0x4A20_0000 => Some(7),    // EON = a ^ !b
-        _ => None,
-    };
-    if let Some(op) = logic_op {
-        let sf = (w >> 31) & 1 == 1; // 0 = 32 位形式，结果要零扩展到 64 位
-        let shift_type = (w >> 22) & 0x3;
-        let amount = (w >> 10) & 0x3F;
-        let a = if rn(w) & 0x1F == 31 { Value::Known(0) } else { regs.read_rn(rn(w)) };
-        let mut b = shift_value(regs.x(rm(w)), shift_type, amount, sf);
-        if matches!(op, 5..=7) {
-            // BIC/ORN/EON：对第二个操作数取反
-            b = Value::binop(Op::Xor, b, Value::Known(u64::MAX));
-        }
-        let a = narrow_value(a, sf);
-        let v = narrow_value(alu(op, a, b), sf);
-        regs.set_x(rd(w), v);
-        return Control::Next;
-    }
-
-    // --- 带标志的加减（ADDS/SUBS，`cmp` 只是 rd=31 的特例）---
-    if w & 0x7F00_0000 == 0x7100_0000 {
-        let sub = (w >> 30) & 1 == 1;
-        let a = regs.read_rn(rn(w));
-        let mut imm = imm12(w);
-        if (w >> 22) & 1 == 1 {
-            imm <<= 12;
-        }
-        if let (Some(x), Some(y)) = (a.get(), Some(imm)) {
-            regs.flags = Some(if sub { flags_sub(x, y) } else { flags_add(x, y) });
-        } else {
-            regs.flags = None;
-        }
-        if rd(w) != 31 {
-            let v = alu(if sub { 1 } else { 0 }, a, Value::Known(imm));
-            regs.set_x(rd(w), v);
-        }
-        return Control::Next;
-    }
-    if w & 0x7F20_0000 == 0x6B00_0000 {
-        let sub = (w >> 30) & 1 == 1;
-        let a = regs.read_rn(rn(w));
-        let b = shift_value(
-            regs.x(rm(w)),
-            (w >> 22) & 3,
-            (w >> 10) & 0x3F,
-            (w >> 31) & 1 == 1,
-        );
-        if let (Some(x), Some(y)) = (a.get(), b.get()) {
-            regs.flags = Some(if sub { flags_sub(x, y) } else { flags_add(x, y) });
-        } else {
-            regs.flags = None;
-        }
-        if rd(w) != 31 {
-            regs.set_x(rd(w), alu(if sub { 1 } else { 0 }, a, b));
-        }
-        return Control::Next;
-    }
-    // 逻辑操作写标志位（ANDS）：置 N/Z，清 C/V
-    if w & 0x7F20_0000 == 0x6A00_0000 {
-        let a = regs.read_rn(rn(w));
-        let b = shift_value(
-            regs.x(rm(w)),
-            (w >> 22) & 3,
-            (w >> 10) & 0x3F,
-            (w >> 31) & 1 == 1,
-        );
-        let v = alu(2, a.clone(), b);
-        regs.flags = v.get().map(flags_logic);
-        if rd(w) != 31 {
-            regs.set_x(rd(w), v);
-        }
-        return Control::Next;
-    }
-
-    // --- 逻辑运算（位掩码立即数）---
-    if (w >> 23) & 0x3F == 0x24 {
-        let sf = (w >> 31) & 1 == 1;
-        let opc = (w >> 29) & 0x3;
-        if let Some(mask) = decode_bit_masks((w >> 22) & 1 == 1, (w >> 16) & 0x3F, (w >> 10) & 0x3F, sf) {
-            let a = narrow_value(regs.read_rn(rn(w)), sf);
-            let op = match opc {
-                1 => Op::Or,
-                2 => Op::Xor,
-                _ => Op::And,
-            };
-            let v = narrow_value(Value::binop(op, a, Value::Known(mask)), sf);
-            if opc == 3 {
-                regs.flags = v.get().map(flags_logic);
+            let Some(target) = target else { return Control::Stop(StopReason::Unsupported) };
+            let opc = w >> 30;
+            if w >> 26 & 1 == 0 && opc != 3 {
+                let size = if opc == 1 { 8 } else { 4 };
+                let v = memory.read(img, target, size);
+                regs.set(Reg::or_zr(rt), if opc == 2 { v.sext(32) } else { v });
             }
-            regs.set_x(rd(w), v);
             return Control::Next;
         }
+        Family::Other => {}
     }
 
-    // --- 访存：LDR/STR（前索引 / 后索引，含回写）---
-    if w & 0x3F00_0000 == 0x3800_0000 {
-        let idx = (w >> 10) & 3;
-        if idx == 1 || idx == 3 {
-            let size = 1usize << ((w >> 30) & 3);
-            let load = (w >> 22) & 1 == 1;
-            let imm9 = ((((w >> 12) & 0x1FF) as i64) << 55) >> 55;
-            let Some(base) = regs.read_rn(rn(w)).get() else {
-                // 存储指令的 rd 是源寄存器，不能被清掉
-                if load {
-                    regs.set_x(rd(w), Value::Unknown);
-                } else {
-                    regs.set_rd(rn(w), Value::Unknown);
-                }
-                return Control::Next;
+    match sem::decode(w) {
+        Sem::AddSub { sf, sub, set_flags, rd, rn, src } => {
+            let a = regs.get(rn).width(sf);
+            let b = operand(regs, src, sf);
+            if set_flags {
+                regs.flags = arith_flags(&a, &b, sub, sf);
+            }
+            let op = if sub { Op::Sub } else { Op::Add };
+            regs.set(rd, Value::binop(op, a, b).width(sf));
+        }
+        Sem::Logic { sf, op, invert, set_flags, rd, rn, src } => {
+            let a = regs.get(rn).width(sf);
+            let b = operand(regs, src, sf);
+            let b = if invert { b.not().width(sf) } else { b };
+            let op = match op {
+                LogicOp::And => Op::And,
+                LogicOp::Orr => Op::Or,
+                LogicOp::Eor => Op::Xor,
             };
-            let addr = if idx == 3 { base.wrapping_add(imm9 as u64) } else { base };
-            if load {
-                regs.set_x(rd(w), mem.read(img, addr, size));
+            let result = Value::binop(op, a, b).width(sf);
+            if set_flags {
+                regs.flags = logic_flags(&result, sf);
+            }
+            regs.set(rd, result);
+        }
+        Sem::MoveWide { sf, kind, rd, imm, shift } => {
+            let placed = imm << shift;
+            let v = match kind {
+                MoveKind::Zero => known(placed),
+                MoveKind::Not => known(!placed),
+                MoveKind::Keep => {
+                    let kept = Value::binop(Op::And, regs.get(rd), known(!(0xFFFFu64 << shift)));
+                    Value::binop(Op::Or, kept, known(placed))
+                }
+            };
+            regs.set(rd, v.width(sf));
+        }
+        Sem::Bitfield { sf, kind, rd, rn, immr, imms } => {
+            let v = bitfield(regs, sf, kind, rd, rn, immr as u32, imms as u32);
+            regs.set(rd, v);
+        }
+        Sem::Extract { sf, rd, rn, rm, lsb } => {
+            let bits: u64 = if sf { 64 } else { 32 };
+            let low = regs.get(rm).width(sf);
+            let v = if lsb == 0 {
+                low
             } else {
-                mem.write(addr, &regs.x(rd(w)), size);
-            }
-            regs.set_rd(rn(w), Value::Known(base.wrapping_add(imm9 as u64)));
-            return Control::Next;
-        }
-
-        // 未缩放立即数（LDUR/STUR）：不回写
-        if idx == 0 && (w >> 21) & 1 == 0 {
-            let size = 1usize << ((w >> 30) & 3);
-            let load = (w >> 22) & 1 == 1;
-            let imm9 = ((((w >> 12) & 0x1FF) as i64) << 55) >> 55;
-            if let Some(base) = regs.read_rn(rn(w)).get() {
-                let addr = base.wrapping_add(imm9 as u64);
-                if load {
-                    regs.set_x(rd(w), mem.read(img, addr, size));
-                } else {
-                    mem.write(addr, &regs.x(rd(w)), size);
-                }
-            } else if load {
-                regs.set_x(rd(w), Value::Unknown);
-            }
-            return Control::Next;
-        }
-
-        // 寄存器偏移：地址 = base + (Rm << (S ? size_log2 : 0))
-        if idx == 2 && (w >> 21) & 1 == 1 {
-            let size = 1usize << ((w >> 30) & 3);
-            let load = (w >> 22) & 1 == 1;
-            let rm = (w >> 16) & 0x1F;
-            let shift = if (w >> 12) & 1 == 1 { (w >> 30) & 3 } else { 0 };
-            let base = regs.read_rn(rn(w)).get();
-            let index = regs.x(rm).get();
-            match (base, index) {
-                (Some(b), Some(i)) => {
-                    let addr = b.wrapping_add(i.wrapping_shl(shift));
-                    if load {
-                        regs.set_x(rd(w), mem.read(img, addr, size));
-                    } else {
-                        mem.write(addr, &regs.x(rd(w)), size);
-                    }
-                }
-                _ => {
-                    if load {
-                        regs.set_x(rd(w), Value::Unknown);
-                    }
-                }
-            }
-            return Control::Next;
-        }
-    }
-
-    // --- 访存：LDR/STR（无符号立即数偏移）---
-    let (size, is_load) = match w & 0xFFC0_0000 {
-        0x3900_0000 => (1usize, false),
-        0x3940_0000 => (1, true),
-        0x7900_0000 => (2, false),
-        0x7940_0000 => (2, true),
-        0xB900_0000 => (4, false),
-        0xB940_0000 => (4, true),
-        0xB980_0000 => (4, true),
-        0xF900_0000 => (8, false),
-        0xF940_0000 => (8, true),
-        _ => (0, false),
-    };
-    if size != 0 {
-        let Some(base) = regs.read_rn(rn(w)).get() else {
-            regs.set_x(rd(w), Value::Unknown);
-            return Control::Next;
-        };
-        let offset = ((w >> 10) & 0xFFF) as u64 * size as u64;
-        let addr = base.wrapping_add(offset);
-        if is_load {
-            // LDRSW：32 位带符号加载
-            let signed = w & 0xFFC0_0000 == 0xB980_0000;
-            let loaded = mem.read(img, addr, size);
-            let value = if signed {
-                match loaded.get() {
-                    Some(v) => Value::Known((v as u32 as i32) as i64 as u64),
-                    None => loaded,
-                }
-            } else {
-                loaded
+                let high = regs.get(rn).width(sf);
+                Value::binop(
+                    Op::Or,
+                    Value::binop(Op::Lsr, low, known(lsb as u64)),
+                    Value::binop(Op::Lsl, high, known(bits - lsb as u64)),
+                )
+                .width(sf)
             };
-            regs.set_x(rd(w), value);
-        } else {
-            mem.write(addr, &regs.x(rd(w)), size);
+            regs.set(rd, v);
         }
-        return Control::Next;
-    }
-
-    // --- 成对访存：STP/LDP（64 位，偏移 / 前索引 / 后索引）---
-    // (load, writeback, post_index, width)
-    let pair = match w & 0xFFC0_0000 {
-        0xA900_0000 => Some((false, false, false, 8)),
-        0xA980_0000 => Some((false, true, false, 8)),
-        0xA880_0000 => Some((false, true, true, 8)),
-        0xA940_0000 => Some((true, false, false, 8)),
-        0xA9C0_0000 => Some((true, true, false, 8)),
-        0xA8C0_0000 => Some((true, true, true, 8)),
-        // 32 位成对（imm7 按 4 缩放）
-        0x2900_0000 => Some((false, false, false, 4)),
-        0x2980_0000 => Some((false, true, false, 4)),
-        0x2880_0000 => Some((false, true, true, 4)),
-        0x2940_0000 => Some((true, false, false, 4)),
-        0x29C0_0000 => Some((true, true, false, 4)),
-        0x28C0_0000 => Some((true, true, true, 4)),
-        _ => None,
-    };
-    if let Some((load, writeback, post, width)) = pair {
-        let off = (((w >> 15) & 0x7F) as i64) * width as i64;
-        let wbytes = width as usize;
-        let Some(base) = regs.read_rn(rn(w)).get() else {
-            return Control::Next;
-        };
-        let addr = if post {
-            base
-        } else {
-            base.wrapping_add(off as u64)
-        };
-        let rt = rd(w);
-        let rt2 = (w >> 10) & 0x1F;
-        if load {
-            let a = mem.read(img, addr, wbytes);
-            let b = mem.read(img, addr + width, wbytes);
-            // 32 位加载零扩展到 64 位
-            let a = if width == 4 { zext32(a) } else { a };
-            let b = if width == 4 { zext32(b) } else { b };
-            regs.set_x(rt, a);
-            regs.set_x(rt2, b);
-        } else {
-            let a = regs.x(rt);
-            let b = regs.x(rt2);
-            let a = if width == 4 { zext32(a) } else { a };
-            mem.write(addr, &a, wbytes);
-            let b = if width == 4 { zext32(b) } else { b };
-            mem.write(addr + width, &b, wbytes);
-        }
-        if writeback {
-            let new = if post {
-                base.wrapping_add(off as u64)
-            } else {
-                addr
+        Sem::CondSelect { sf, rd, rn, rm, cond, invert, increment } => {
+            let when_true = regs.get(rn).width(sf);
+            let alt = regs.get(rm).width(sf);
+            let when_false = match (invert, increment) {
+                (false, false) => alt,
+                (false, true) => Value::binop(Op::Add, alt, known(1)),
+                (true, false) => alt.not(),
+                (true, true) => Value::binop(Op::Sub, known(0), alt),
+            }
+            .width(sf);
+            let v = match cond_holds(cond as u32, regs.flags) {
+                Some(true) => when_true,
+                Some(false) => when_false,
+                None if when_true == when_false && when_true != Value::Unknown => when_true,
+                None => Value::Unknown,
             };
-            regs.set_rd(rn(w), Value::Known(new));
+            regs.set(rd, v);
         }
-        return Control::Next;
-    }
-
-    // --- 移位（UBFM/SBFM 立即数形式，仅 64 位）---
-    if matches!(w & 0xFFC0_0000, 0xD340_0000 | 0x9340_0000 | 0x5300_0000 | 0x1300_0000) {
-        let sf = (w >> 31) & 1 == 1;
-        let is_signed = (w >> 30) & 1 == 1;
-        let immr = ((w >> 16) & 0x3F) as u32;
-        let imms = ((w >> 10) & 0x3F) as u32;
-        let bits = if sf { 64 } else { 32 };
-        let res = match regs.read_rn(rn(w)).get() {
-            Some(x) => {
-                let x = if sf { x } else { x & 0xFFFF_FFFF };
-                if imms == bits - 1 {
-                    Some(if is_signed {
-                        if sf {
-                            ((x as i64) >> immr) as u64
-                        } else {
-                            (((x as u32) as i32) >> immr) as u32 as u64
-                        }
-                    } else {
-                        x >> immr
-                    })
-                } else if imms + 1 == bits - immr {
-                    Some(if sf { x << (bits - immr) } else { (x << (bits - immr)) & 0xFFFF_FFFF })
-                } else {
-                    None
+        Sem::CondCompare { sf, sub, rn, src, cond, nzcv } => {
+            regs.flags = match cond_holds(cond as u32, regs.flags) {
+                Some(true) => {
+                    let a = regs.get(rn).width(sf);
+                    let b = operand(regs, src, sf);
+                    arith_flags(&a, &b, sub, sf)
                 }
-            }
-            None => None,
-        };
-        regs.set_x(rd(w), Value::from(res));
-        return Control::Next;
-    }
-
-    // --- 条件选择全家桶：CSEL / CSINC / CSINV / CSNEG（32/64 位）---
-    //
-    // 32 位的 csel 极其常见（`csel w8, w13, w8, eq`），早先只匹配 64 位掩码，
-    // 导致整条链在索引寄存器处断成未知。
-    if matches!(w & 0x1FE0_0C00, 0x1A80_0000 | 0x1A80_0400 | 0x5A80_0000 | 0x5A80_0400) {
-        let sf = (w >> 31) & 1 == 1;
-        let op = (w >> 30) & 1 == 1; // 0 = CSEL/CSINC, 1 = CSINV/CSNEG
-        let o2 = (w >> 10) & 1 == 1; // 0 = CSEL/CSINV, 1 = CSINC/CSNEG
-        // 条件码在 bit 15-12；早先误用 w & 0xF（那是 Rd 的低 4 位），
-        // 会把 LS/GT 之类的错码当成真条件，导致选错手臂。
-        let taken = cond_holds((w >> 12) & 0xF, regs.flags);
-        let arm = |v: u64| -> u64 {
-            let v = match (op, o2) {
-                (false, false) => v,                // CSEL
-                (false, true) => v.wrapping_add(1), // CSINC
-                (true, false) => !v,                // CSINV
-                (true, true) => v.wrapping_neg(),   // CSNEG
+                Some(false) => Some(Flags { n: nzcv & 8 != 0, z: nzcv & 4 != 0, c: nzcv & 2 != 0, v: nzcv & 1 != 0 }),
+                None => None,
             };
-            if sf { v } else { v & 0xFFFF_FFFF }
-        };
-        match taken {
-            Some(true) => {
-                regs.set_x(rd(w), regs.read_rn(rn(w)));
-                return Control::Next;
+        }
+        Sem::ShiftVar { sf, rd, rn, rm, shift } => {
+            let bits = if sf { 64 } else { 32 };
+            let v = match regs.get(rm).get() {
+                Some(amount) => shifted(regs.get(rn).width(sf), shift, (amount % bits) as u32, sf),
+                None => Value::Unknown,
+            };
+            regs.set(rd, v);
+        }
+        Sem::MulAdd { sf, sub, rd, rn, rm, ra } => {
+            let product = Value::binop(Op::Mul, regs.get(rn).width(sf), regs.get(rm).width(sf));
+            let op = if sub { Op::Sub } else { Op::Add };
+            regs.set(rd, Value::binop(op, regs.get(ra).width(sf), product).width(sf));
+        }
+        Sem::Load { mem, dst, ext } => {
+            let at = locate(regs, &mem);
+            if let Some(dst) = dst {
+                let v = load(img, memory, at, mem.size);
+                let bits = mem.size as u32 * 8;
+                regs.set(dst, match ext {
+                    LoadExt::Zero => v,
+                    LoadExt::Sign64 => v.sext(bits),
+                    LoadExt::Sign32 => v.sext(bits).zext(32),
+                });
             }
-            Some(false) => {
-                if let Some(v) = regs.x(rm(w)).get() {
-                    regs.set_x(rd(w), Value::Known(arm(v)));
-                } else {
-                    regs.set_x(rd(w), Value::Unknown);
-                }
-                return Control::Next;
+        }
+        Sem::Store { mem, src } => {
+            let value = src.map_or(Value::Unknown, |r| regs.get(r));
+            if let Some(at) = locate(regs, &mem) {
+                memory.write(at, &value, mem.size as usize);
             }
-            None => {
-                // 条件未知：**不猜**。
-                //
-                // 曾尝试分叉（两条手臂各走一条路径），默认预算下分叉会让状态翻倍、
-                // 迅速撞上状态上限，导致"另一条手臂没跑到"被误当成"不存在"——
-                // 实测冲突从 1 升到 23。要正确分叉必须保证探索完整，代价是几乎
-                // 所有派发器都超出预算，解出数反而从 277 掉到 188。故维持置未知。
-                regs.set_x(rd(w), Value::Unknown);
-                return Control::Next;
+        }
+        Sem::LoadPair { mem, dst, signed } => {
+            let at = locate(regs, &mem);
+            if let Some((first, second)) = dst {
+                let a = load(img, memory, at, mem.size);
+                let b = load(img, memory, at.map(|a| a.wrapping_add(mem.size as u64)), mem.size);
+                let fix = |v: Value| if signed { v.sext(32) } else { v };
+                regs.set(first, fix(a));
+                regs.set(second, fix(b));
+            }
+        }
+        Sem::StorePair { mem, src } => {
+            let (a, b) = match src {
+                Some((first, second)) => (regs.get(first), regs.get(second)),
+                None => (Value::Unknown, Value::Unknown),
+            };
+            if let Some(at) = locate(regs, &mem) {
+                memory.write(at, &a, mem.size as usize);
+                memory.write(at.wrapping_add(mem.size as u64), &b, mem.size as usize);
+            }
+        }
+        Sem::Opaque { clobber, flags } => {
+            regs.clobber(clobber);
+            if flags {
+                regs.flags = None;
             }
         }
     }
-
-    // --- 乘加/乘减（MADD/MSUB，仅 64 位）---
-    if matches!(w & 0xFFE0_8000, 0x9B00_0000 | 0x9B00_8000 | 0x1B00_0000 | 0x1B00_8000) {
-        let sf = (w >> 31) & 1 == 1;
-        let sub = (w >> 15) & 1 == 1;
-        let ra = (w >> 10) & 0x1F;
-        let (a, b, c) = (
-            regs.read_rn(rn(w)).get(),
-            regs.x(rm(w)).get(),
-            if ra == 31 { Some(0) } else { regs.x(ra).get() },
-        );
-        let res = match (a, b, c) {
-            (Some(x), Some(y), Some(z)) => {
-                let prod = x.wrapping_mul(y);
-                Some(if sub { z.wrapping_sub(prod) } else { z.wrapping_add(prod) })
-            }
-            _ => None,
-        };
-        let res = res.map(|v| if sf { v } else { v & 0xFFFF_FFFF });
-        regs.set_x(rd(w), Value::from(res));
-        return Control::Next;
-    }
-
-    // 未建模的指令：保守处理——把目的寄存器（Rd）置未知后继续。
-    // "继续"比"停下"重要：派发器块里混着大量算术与访存指令，停下就什么都解不出；
-    // 而置未知只损失知识，绝不凭空造值。
-    regs.set_x(rd(w), Value::Unknown);
     Control::Next
-}
-
-/// 32 位语义：把值零扩展到 64 位（AArch64 的 W 寄存器写入会清高 32 位）。
-fn zext32(v: Value) -> Value {
-    match v.get() {
-        Some(x) => Value::Known(x & 0xFFFF_FFFF),
-        None => match v {
-            Value::Unknown => Value::Unknown,
-            other => Value::Op(Op::And, std::rc::Rc::new(other), std::rc::Rc::new(Value::Known(0xFFFF_FFFF))),
-        },
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::image::ElfImage;
 
-    fn img(words: &[u32]) -> ElfImage {
-        let mut b = vec![0u8; 0x200];
-        b[0..4].copy_from_slice(b"\x7fELF");
-        b[4] = 2;
-        b[5] = 1;
-        b[6] = 1;
-        b[0x12..0x14].copy_from_slice(&183u16.to_le_bytes());
-        b[0x20..0x28].copy_from_slice(&64u64.to_le_bytes());
-        b[0x36..0x38].copy_from_slice(&56u16.to_le_bytes());
-        b[0x38..0x3a].copy_from_slice(&1u16.to_le_bytes());
-        let base = 64;
-        b[base..base + 4].copy_from_slice(&1u32.to_le_bytes());
-        b[base + 4..base + 8].copy_from_slice(&5u32.to_le_bytes());
-        b[base + 8..base + 16].copy_from_slice(&0x100u64.to_le_bytes());
-        b[base + 16..base + 24].copy_from_slice(&0x1000u64.to_le_bytes());
-        let len = (words.len() * 4) as u64;
-        b[base + 32..base + 40].copy_from_slice(&len.to_le_bytes());
-        b[base + 40..base + 48].copy_from_slice(&len.to_le_bytes());
-        for (i, w) in words.iter().enumerate() {
-            let off = 0x100 + i * 4;
-            b[off..off + 4].copy_from_slice(&w.to_le_bytes());
+    const BASE: u64 = 0x1000;
+
+    fn image(words: &[u32]) -> ElfImage {
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        ElfImage::from_flat(bytes, BASE).unwrap()
+    }
+
+    fn exec(words: &[u32], setup: impl FnOnce(&mut Regs)) -> (Regs, Control) {
+        let img = image(words);
+        let mut regs = Regs::default();
+        setup(&mut regs);
+        let mut memory = Memory::default();
+        let mut last = Control::Next;
+        for i in 0..words.len() as u64 {
+            last = step(&img, &mut memory, &mut regs, BASE + 4 * i);
         }
-        ElfImage::parse(b).unwrap()
+        (regs, last)
+    }
+
+    fn x(regs: &Regs, n: u8) -> Option<u64> {
+        regs.get(Reg::X(n)).get()
     }
 
     #[test]
     fn movz_movk_build_a_constant() {
-        // movz x1, #0x1234 ; movk x1, #0xabcd, lsl #16
-        let im = img(&[0xD282_4681, 0xF2B5_79A1]);
-        let mut r = Regs::default();
-        let mut mem = Memory::default();
-        assert_eq!(step(&im, &mut mem, &mut r, 0x1000), Control::Next);
-        assert_eq!(step(&im, &mut mem, &mut r, 0x1004), Control::Next);
-        assert_eq!(r.x(1), Value::Known(0xABCD_1234));
+        let (r, _) = exec(&[0xD282_4681, 0xF2B5_79A1], |_| {});
+        assert_eq!(x(&r, 1), Some(0xABCD_1234));
+    }
+
+    #[test]
+    fn movn_w_is_zero_extended() {
+        let (r, _) = exec(&[0x1280_0008], |_| {}); // mov w8, #-1
+        assert_eq!(x(&r, 8), Some(0xFFFF_FFFF));
     }
 
     #[test]
     fn add_immediate_and_br() {
-        // add x2, x1, #8 ; br x2
-        let im = img(&[0x9100_2022, 0xD61F_0040]);
-        let mut r = Regs::default();
-        let mut mem = Memory::default();
-        r.set_x(1, Value::Known(0x2000));
-        step(&im, &mut mem, &mut r, 0x1000);
-        assert_eq!(r.x(2), Value::Known(0x2008));
-        assert_eq!(step(&im, &mut mem, &mut r, 0x1004), Control::Jump(0x2008));
-    }
-
-    #[test]
-    fn cbz_with_known_value() {
-        // cbz x1, +8 ; nop
-        let im = img(&[0xB400_0041, 0xD503_201F]);
-        let mut r = Regs::default();
-        let mut mem = Memory::default();
-        r.set_x(1, Value::Known(0));
-        assert_eq!(
-            step(&im, &mut mem, &mut r, 0x1000),
-            Control::Cond { taken: Some(true), target: 0x1008 }
-        );
-        r.set_x(1, Value::Known(5));
-        assert_eq!(
-            step(&im, &mut mem, &mut r, 0x1000),
-            Control::Cond { taken: Some(false), target: 0x1008 }
-        );
-    }
-
-    #[test]
-    fn load_literal() {
-        // ldr x3, +8  (在 0x1008 处放一个 8 字节常量)
-        let mut im = img(&[0x5800_0043, 0xD503_201F, 0x0000_0001, 0x0000_0000]);
-        let _ = &mut im;
-        let mut r = Regs::default();
-        let mut mem = Memory::default();
-        assert_eq!(step(&im, &mut mem, &mut r, 0x1000), Control::Next);
-        assert_eq!(r.x(3), Value::Known(1));
+        let (r, last) = exec(&[0x9100_2022, 0xD61F_0040], |r| r.set(Reg::X(1), known(0x2000)));
+        assert_eq!(x(&r, 2), Some(0x2008));
+        assert_eq!(last, Control::Jump(0x2008));
     }
 
     #[test]
     fn unknown_branch_stops() {
-        let im = img(&[0xD61F_0020]); // br x1
-        let mut r = Regs::default();
-        let mut mem = Memory::default();
-        assert_eq!(
-            step(&im, &mut mem, &mut r, 0x1000),
-            Control::Stop(StopReason::IndirectUnknown)
-        );
+        let (_, last) = exec(&[0xD61F_0020], |_| {});
+        assert_eq!(last, Control::Stop(StopReason::IndirectUnknown));
+    }
+
+    #[test]
+    fn cbz_with_known_value() {
+        let (_, last) = exec(&[0xB400_0041], |r| r.set(Reg::X(1), known(0)));
+        assert_eq!(last, Control::Cond { taken: Some(true), target: 0x1008 });
+        let (_, last) = exec(&[0xB400_0041], |r| r.set(Reg::X(1), known(5)));
+        assert_eq!(last, Control::Cond { taken: Some(false), target: 0x1008 });
+    }
+
+    #[test]
+    fn cbz_w_ignores_the_high_half() {
+        let (_, last) = exec(&[0x3400_0041], |r| r.set(Reg::X(1), known(0xFFFF_FFFF_0000_0000)));
+        assert_eq!(last, Control::Cond { taken: Some(true), target: 0x1008 });
+    }
+
+    #[test]
+    fn load_literal_reads_the_pool() {
+        let img = image(&[0x5800_0043, 0xD503_201F, 0x0000_0001, 0x0000_0000]);
+        let mut regs = Regs::default();
+        step(&img, &mut Memory::default(), &mut regs, BASE);
+        assert_eq!(x(&regs, 3), Some(1));
+    }
+
+    #[test]
+    fn shift_aliases() {
+        let (r, _) = exec(&[0xD37D_F108], |r| r.set(Reg::X(8), known(5))); // lsl x8,x8,#3
+        assert_eq!(x(&r, 8), Some(40));
+        let (r, _) = exec(&[0x9340_7D08], |r| r.set(Reg::X(8), known(0x8000_0000))); // sxtw x8,w8
+        assert_eq!(x(&r, 8), Some(0xFFFF_FFFF_8000_0000));
+        let (r, _) = exec(&[0xD344_2C20], |r| r.set(Reg::X(1), known(0xABCD))); // ubfx x0,x1,#4,#8
+        assert_eq!(x(&r, 0), Some(0xBC));
+        let (r, _) = exec(&[0x1304_7C20], |r| r.set(Reg::X(1), known(0x8000_0000))); // asr w0,w1,#4
+        assert_eq!(x(&r, 0), Some(0xF800_0000));
+    }
+
+    #[test]
+    fn extended_register_add() {
+        let (r, _) = exec(&[0x8B28_C129], |r| {
+            r.set(Reg::X(9), known(0x1000));
+            r.set(Reg::X(8), known(0xFFFF_FFFC)); // -4 as w
+        });
+        assert_eq!(x(&r, 9), Some(0xFFC));
+    }
+
+    #[test]
+    fn compare_is_done_at_the_instruction_width() {
+        let (_, last) = exec(&[0x7100_011F, 0x5400_004B], |r| r.set(Reg::X(8), known(0xFFFF_FFFF)));
+        assert_eq!(last, Control::Cond { taken: Some(true), target: 0x100C });
+        let (r, _) = exec(&[0x7100_0508], |r| r.set(Reg::X(8), known(0))); // subs w8,w8,#1
+        assert_eq!(x(&r, 8), Some(0xFFFF_FFFF));
+    }
+
+    #[test]
+    fn unmodelled_flag_writers_invalidate_flags() {
+        // cmp x1,#0 ; adcs x0,x1,x2 ; b.eq
+        let (_, last) = exec(&[0xF100_003F, 0xBA02_0020, 0x5400_0040], |r| r.set(Reg::X(1), known(0)));
+        assert_eq!(last, Control::Cond { taken: None, target: 0x1010 });
+    }
+
+    #[test]
+    fn conditional_compare() {
+        let (_, last) = exec(&[0x7100_111F, 0x7A44_1900, 0x5400_0040], |r| r.set(Reg::X(8), known(4)));
+        assert_eq!(last, Control::Cond { taken: Some(false), target: 0x1010 });
+        let (_, last) = exec(&[0x7100_111F, 0x7A44_1900, 0x5400_0040], |_| {});
+        assert_eq!(last, Control::Cond { taken: None, target: 0x1010 });
+    }
+
+    #[test]
+    fn csel_takes_the_selected_arm() {
+        let setup = |v: u64| {
+            move |r: &mut Regs| {
+                r.set(Reg::X(9), known(v));
+                r.set(Reg::X(13), known(0x11));
+                r.set(Reg::X(8), known(0x22));
+            }
+        };
+        let (r, _) = exec(&[0x7100_053F, 0x1A88_01A8], setup(1));
+        assert_eq!(x(&r, 8), Some(0x11));
+        let (r, _) = exec(&[0x7100_053F, 0x1A88_01A8], setup(2));
+        assert_eq!(x(&r, 8), Some(0x22));
+    }
+
+    #[test]
+    fn vector_pair_store_moves_sp_and_touches_no_gpr() {
+        let (r, _) = exec(&[0x6DBE_27E8], |r| {
+            r.set(Reg::Sp, known(0x8000));
+            r.set(Reg::X(8), known(7));
+        });
+        assert_eq!(r.get(Reg::Sp).get(), Some(0x7FE0));
+        assert_eq!(x(&r, 8), Some(7));
+    }
+
+    #[test]
+    fn pair_load_from_unknown_base_clobbers_both() {
+        let (r, _) = exec(&[0xA940_0440], |r| {
+            r.set(Reg::X(0), known(1));
+            r.set(Reg::X(1), known(2));
+        });
+        assert_eq!(r.get(Reg::X(0)), Value::Unknown);
+        assert_eq!(r.get(Reg::X(1)), Value::Unknown);
+    }
+
+    #[test]
+    fn store_to_unknown_address_keeps_the_source() {
+        let (r, _) = exec(&[0xF900_0040], |r| r.set(Reg::X(0), known(9)));
+        assert_eq!(x(&r, 0), Some(9));
+    }
+
+    #[test]
+    fn stack_round_trip_with_writeback() {
+        let (r, _) = exec(&[0xA9BF_7BFD, 0xA8C1_07E0], |r| {
+            r.set(Reg::Sp, known(0x8000));
+            r.set(Reg::X(29), known(0xAA));
+            r.set(Reg::X(30), known(0xBB));
+        });
+        assert_eq!((x(&r, 0), x(&r, 1)), (Some(0xAA), Some(0xBB)));
+        assert_eq!(r.get(Reg::Sp).get(), Some(0x8000));
+    }
+
+    #[test]
+    fn sign_extending_load() {
+        let img = image(&[0x1000_0041, 0xB980_0020, 0xFFFF_FFFC]); // adr x1,+8 ; ldrsw x0,[x1]
+        let mut regs = Regs::default();
+        let mut memory = Memory::default();
+        step(&img, &mut memory, &mut regs, BASE);
+        step(&img, &mut memory, &mut regs, BASE + 4);
+        assert_eq!(x(&regs, 0), Some(0xFFFF_FFFF_FFFF_FFFC));
+    }
+
+    #[test]
+    fn call_clobbers_caller_saved_registers_only() {
+        let (r, _) = exec(&[0x9400_0001], |r| {
+            r.set(Reg::X(8), known(1));
+            r.set(Reg::X(19), known(2));
+        });
+        assert_eq!(r.get(Reg::X(8)), Value::Unknown);
+        assert_eq!(x(&r, 19), Some(2));
     }
 }

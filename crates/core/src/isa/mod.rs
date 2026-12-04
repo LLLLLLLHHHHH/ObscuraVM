@@ -10,6 +10,7 @@ use crate::image::VAddr;
 
 pub mod defs;
 pub mod encode;
+pub mod sem;
 
 /// 无条件跳转 B 的基码。
 pub const B_OPCODE: u32 = 0x1400_0000;

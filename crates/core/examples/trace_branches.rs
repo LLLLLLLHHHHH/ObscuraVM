@@ -16,7 +16,7 @@ fn main() {
     let img = ElfImage::open(&path).unwrap();
     let mut regs = Regs::default();
     regs.sp = Value::Known(STACK_BASE);
-    let mut mem = Memory::new(&img);
+    let mut mem = Memory::default();
     let mut pc = entry;
 
     for step_no in 0..max_steps {
@@ -40,7 +40,7 @@ fn main() {
                 let flags = before.flags;
                 println!(
                     "{step_no:>3} {pc:>6x}: {w:#010x} cond rn=x{rn}={:?} flags={:?} -> {:?}",
-                    before.read_rn(rn).get().map(|v| format!("{v:x}")),
+                    before.get(obscuravm_core::isa::sem::Reg::or_sp(rn)).get().map(|v| format!("{v:x}")),
                     flags,
                     taken
                 );
@@ -64,10 +64,6 @@ fn main() {
                     println!("{step_no:>3} {pc:>6x}: bl");
                 }
                 pc += 4;
-            }
-            Control::Call(t) => {
-                println!("{step_no:>3} {pc:>6x}: call {t:x}");
-                pc = t;
             }
             Control::Stop(r) => {
                 println!("{step_no:>3} {pc:>6x}: stop {r:?}");

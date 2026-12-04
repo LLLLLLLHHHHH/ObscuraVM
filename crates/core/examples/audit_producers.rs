@@ -116,7 +116,7 @@ fn main() {
                 match s.func_start { Some(f) => f, None => continue }
             } else { s.block_start };
             let out = run(&img, entry, Budget { max_steps: steps, max_states: states });
-            if out.target_of(s.br).is_some() { resolved.insert(s.br); }
+            if out.candidates(s.br).is_some() { resolved.insert(s.br); }
         }
     }
 

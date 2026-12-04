@@ -50,7 +50,7 @@ fn main() {
 
     let mut regs = Regs::default();
     regs.sp = Value::Known(obscuravm_core::solve::mem::STACK_BASE);
-    let mut mem = Memory::new(&img);
+    let mut mem = Memory::default();
     let override_start = std::env::args().nth(3);
     let mut pc = match override_start {
         Some(s) => u64::from_str_radix(s.trim_start_matches("0x"), 16).unwrap(),
@@ -63,7 +63,7 @@ fn main() {
         let ins = decode(w, VAddr(pc));
         let tag = kind_of(w);
         let before_rd = regs.x(rd(w));
-        let before_rn = regs.read_rn(rn(w));
+        let before_rn = regs.get(obscuravm_core::isa::sem::Reg::or_sp(rn(w)));
         let c = step(&img, &mut mem, &mut regs, pc);
 
         let mut note = String::new();
@@ -113,10 +113,6 @@ fn main() {
                     break;
                 }
             },
-            Control::Call(t) => {
-                println!("  => call {t:x}");
-                pc = t;
-            }
             Control::Stop(r) => {
                 println!("  => stop {r:?}");
                 break;

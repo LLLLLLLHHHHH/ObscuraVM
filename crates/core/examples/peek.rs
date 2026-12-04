@@ -17,7 +17,7 @@ fn main() {
     let img = ElfImage::open(&path).unwrap();
     let mut regs = Regs::default();
     regs.sp = Value::Known(STACK_BASE);
-    let mut mem = Memory::new(&img);
+    let mut mem = Memory::default();
     let mut pc = entry;
 
     for _ in 0..max_steps {
@@ -38,7 +38,6 @@ fn main() {
                 Some(false) => pc += 4,
                 None => pc += 4, // 单路径：未知条件按 fallthrough 走
             },
-            Control::Call(t) => pc = t,
             Control::Stop(r) => {
                 println!("stopped at {pc:x}: {r:?} (never reached {stop_pc:x})");
                 return;

@@ -22,12 +22,13 @@ fn main() {
         },
     );
     println!(
-        "entry={entry:x} br={br:x} steps={} states={} exhausted={}",
-        out.steps, out.states, out.exhausted
+        "entry={entry:x} br={br:x} steps={} states={} truncated={}",
+        out.steps, out.states, out.is_truncated()
     );
-    println!("target_of(br) = {:?}", out.target_of(br).map(|s| {
+    println!("resolved(br)   = {:?}", out.resolved(br).map(|t| format!("{t:x}")));
+    println!("candidates(br) = {:?}", out.candidates(br).map(|s| {
         s.iter().map(|t| format!("{t:x}")).collect::<Vec<_>>()
     }));
-    println!("all targets   = {:?}", out.targets.keys().map(|k| format!("{k:x}")).collect::<Vec<_>>());
-    println!("stops         = {:?}", out.stops);
+    println!("resolved all   = {}", out.resolved_all().len());
+    println!("stops          = {:?}", out.stops);
 }

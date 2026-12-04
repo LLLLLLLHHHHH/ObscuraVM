@@ -11,7 +11,7 @@ fn main() {
     for s in &sites {
         let entry = s.func_start.unwrap_or(s.block_start);
         let out = run(&img, entry, Budget { max_steps: 400, max_states: 64 });
-        if out.target_of(s.br).is_some() { continue }
+        if out.candidates(s.br).is_some() { continue }
         let form = match out.br_values.get(&s.br) {
             Some(Value::Known(v)) => format!("known {v:#x}"),
             Some(Value::Sym(i)) => format!("sym x{i}"),

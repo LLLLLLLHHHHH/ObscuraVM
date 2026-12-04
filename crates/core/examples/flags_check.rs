@@ -8,7 +8,7 @@ fn main() {
     let words: Vec<u32> = [0x5280c4c9u32, 0x7128993fu32, 0x7128993f].to_vec();
     let _ = words;
     let mut regs = Regs::default();
-    let mut mem = Memory::new(&img);
+    let mut mem = Memory::default();
     for (pc, w) in [(0x2281a8u64, 0x5280c4c9u32), (0x2281d4, 0x7128993f)] {
         let b = img.read(VAddr(pc), 4).unwrap();
         let real = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);

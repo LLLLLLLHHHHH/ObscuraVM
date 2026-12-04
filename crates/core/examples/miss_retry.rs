@@ -23,7 +23,7 @@ fn main() {
             if resolved.contains(&s.br) { continue; }
             let entry = if use_func { match s.func_start { Some(f)=>f, None=>continue } } else { s.block_start };
             let out = run(&img, entry, Budget{max_steps: steps, ..Default::default()});
-            if out.target_of(s.br).is_some() { resolved.insert(s.br); }
+            if out.candidates(s.br).is_some() { resolved.insert(s.br); }
         }
     }
     let missed: Vec<u64> = oracle.keys().copied().filter(|b| !resolved.contains(b)).collect();
@@ -37,7 +37,7 @@ fn main() {
         for (steps, states) in [(400u32, 64u32), (1500, 256)] {
             for entry in [Some(site.block_start), site.func_start].into_iter().flatten() {
                 let out = run(&img, entry, Budget{max_steps: steps, max_states: states});
-                if out.target_of(*br).is_some() { fixed = true; break; }
+                if out.candidates(*br).is_some() { fixed = true; break; }
             }
             if fixed { break; }
         }

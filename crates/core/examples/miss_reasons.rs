@@ -27,7 +27,7 @@ fn main() {
                 ..Default::default()
             },
         );
-        if out.target_of(site.br).is_some() {
+        if out.candidates(site.br).is_some() {
             continue;
         }
         missed += 1;
@@ -36,9 +36,8 @@ fn main() {
             Some((_, StopReason::Return)) => "return",
             Some((_, StopReason::Unsupported)) => "unsupported",
             Some((_, StopReason::Undecodable)) => "undecodable",
-            Some((_, StopReason::Loop)) => "loop",
             Some((_, StopReason::InvalidTarget)) => "invalid_target",
-            None if out.exhausted => "budget",
+            None if out.is_truncated() => "budget",
             None => "no_stop",
         };
         *hist.entry(reason).or_default() += 1;

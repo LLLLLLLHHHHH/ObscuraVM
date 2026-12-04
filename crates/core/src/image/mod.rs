@@ -6,6 +6,7 @@
 pub mod regions;
 
 use crate::diag::{Refusal, Result};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 
@@ -90,6 +91,8 @@ pub struct ElfImage {
     pub relocations: Vec<Relocation>,
     /// 最后一个 `memsz > filesz` 的 PT_LOAD 的尾部区间
     pub bss: Option<(VAddr, VAddr)>,
+    /// 重定位槽地址 → `relocations` 下标。按地址查槽是求值的热路径，不能线性扫。
+    reloc_index: BTreeMap<u64, usize>,
 }
 
 impl fmt::Debug for ElfImage {
@@ -142,6 +145,7 @@ impl ElfImage {
             segments: regions,
             relocations: Vec::new(),
             bss: None,
+            reloc_index: BTreeMap::new(),
         })
     }
 
@@ -239,8 +243,15 @@ impl ElfImage {
             segments,
             relocations: Vec::new(),
             bss,
+            reloc_index: BTreeMap::new(),
         };
         img.relocations = img.parse_relocations()?;
+        img.reloc_index = img
+            .relocations
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.offset.0, i))
+            .collect();
         Ok(img)
     }
 
@@ -306,6 +317,29 @@ impl ElfImage {
     pub fn read(&self, va: VAddr, len: usize) -> Option<&[u8]> {
         let off = self.vaddr_to_offset(va)? as usize;
         self.bytes.get(off..off + len)
+    }
+
+    /// 覆盖 `addr` 的重定位槽（槽宽 8 字节）。
+    pub fn relocation_covering(&self, addr: u64) -> Option<&Relocation> {
+        let (slot, index) = self.reloc_index.range(..=addr).next_back()?;
+        (addr - slot < 8).then(|| &self.relocations[*index])
+    }
+
+    /// 装载完成后 `addr` 处的字节：重定位槽取重定位结果，其余取文件内容，BSS 为 0。
+    ///
+    /// 只有 `R_AARCH64_RELATIVE` 的结果静态可知（镜像基址按 0 计）；其它类型的槽要等
+    /// 符号解析，返回 `None`——文件里那 8 个字节不是它运行时的值。
+    pub fn loaded_byte(&self, addr: u64) -> Option<u8> {
+        if let Some(r) = self.relocation_covering(addr) {
+            return (r.kind == R_AARCH64_RELATIVE)
+                .then(|| (r.addend as u64 >> (8 * (addr - r.offset.0))) as u8);
+        }
+        if let Some(b) = self.read(VAddr(addr), 1) {
+            return Some(b[0]);
+        }
+        self.bss
+            .is_some_and(|(lo, hi)| addr >= lo.0 && addr < hi.0)
+            .then_some(0)
     }
 
     /// 可变字节视图。用于构造测试固件与就地改写；分析路径不应使用。

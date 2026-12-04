@@ -1,6 +1,7 @@
 //! 寄存器与标志位状态。
 
 pub use super::expr::Value;
+use crate::isa::sem::Reg;
 
 /// NZCV 标志。
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -34,37 +35,34 @@ impl Default for Regs {
 }
 
 impl Regs {
-    /// 读通用寄存器。编号 31 是 XZR（恒 0），不是 x0，也不是 SP——
-    /// SP 只能通过 `read_rn` 读到（仅加/减立即数与访存基址用它）。
+    /// 按编号读通用寄存器。编号 31 读作 XZR（恒 0）——`BR/BLR` 的操作数就是这个语义。
     pub fn x(&self, i: u32) -> Value {
-        let n = (i & 0x1F) as usize;
-        if n == 31 {
-            Value::Known(0)
-        } else {
-            self.x[n].clone()
+        self.get(if i & 0x1F == 31 { Reg::Zr } else { Reg::X((i & 0x1F) as u8) })
+    }
+
+    pub fn get(&self, r: Reg) -> Value {
+        match r {
+            Reg::X(n) => self.x[n as usize].clone(),
+            Reg::Sp => self.sp.clone(),
+            Reg::Zr => Value::Known(0),
         }
     }
 
-    pub fn set_x(&mut self, i: u32, v: Value) {
-        if i & 0x1F == 31 {
-            return;
-        }
-        self.x[(i & 0x1F) as usize] = v;
-    }
-
-    pub fn read_rn(&self, i: u32) -> Value {
-        if i & 0x1F == 31 {
-            self.sp.clone()
-        } else {
-            self.x(i)
+    /// 写寄存器。写 XZR 被丢弃。
+    pub fn set(&mut self, r: Reg, v: Value) {
+        match r {
+            Reg::X(n) => self.x[n as usize] = v,
+            Reg::Sp => self.sp = v,
+            Reg::Zr => {}
         }
     }
 
-    pub fn set_rd(&mut self, i: u32, v: Value) {
-        if i & 0x1F == 31 {
-            self.sp = v;
-        } else {
-            self.set_x(i, v);
+    /// 把位图里的通用寄存器置未知（bit n = Xn）。
+    pub fn clobber(&mut self, mask: u32) {
+        for n in 0..31 {
+            if mask >> n & 1 == 1 {
+                self.x[n] = Value::Unknown;
+            }
         }
     }
 }
@@ -92,19 +90,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn xzr_writes_are_dropped() {
+    fn xzr_reads_zero_and_drops_writes() {
         let mut r = Regs::default();
-        let before = r.x(31);
-        r.set_x(31, Value::Known(7));
-        assert_eq!(r.x(31), before); // 没写进别的寄存器
+        r.set(Reg::Zr, Value::Known(7));
+        assert_eq!(r.get(Reg::Zr), Value::Known(0));
+        assert_eq!(r.x(31), Value::Known(0));
     }
 
     #[test]
-    fn sp_is_separate_from_x31() {
+    fn sp_is_separate_from_xzr() {
         let mut r = Regs::default();
-        r.set_rd(31, Value::Known(0x1000));
-        assert_eq!(r.sp, Value::Known(0x1000));
-        assert_eq!(r.read_rn(31), Value::Known(0x1000));
+        r.set(Reg::Sp, Value::Known(0x1000));
+        assert_eq!(r.get(Reg::Sp), Value::Known(0x1000));
+        assert_eq!(r.get(Reg::Zr), Value::Known(0));
     }
 
     #[test]
@@ -112,5 +110,14 @@ mod tests {
         let r = Regs::default();
         assert_ne!(r.x(1), r.x(2)); // 不同寄存器不相等，否则会互相抵消
         assert_eq!(r.x(1).get(), None);
+    }
+
+    #[test]
+    fn clobber_hits_only_the_masked_registers() {
+        let mut r = Regs::default();
+        r.clobber(0b101);
+        assert_eq!(r.x(0), Value::Unknown);
+        assert_ne!(r.x(1), Value::Unknown);
+        assert_eq!(r.x(2), Value::Unknown);
     }
 }

@@ -7,7 +7,7 @@
 //! 1. 一个站点解出多个候选时**拒绝**——猜一个等于把控制流改错；
 //! 2. 编码失败（越界/未对齐）也**拒绝**，绝不截断位移。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use crate::diag::{Refusal, Result};
 use crate::flow::BrSite;
@@ -44,25 +44,15 @@ impl PatchPlan {
 
 /// 根据求解结果规划补丁。
 ///
-/// `resolved` 是「站点 → 候选目标集合」。只要候选不唯一就拒绝。
-pub fn plan(img: &ElfImage, sites: &[BrSite], resolved: &BTreeMap<u64, BTreeSet<u64>>) -> PatchPlan {
+/// `resolved` 是「站点 → 唯一目标」。求解器已保证这里的每个目标都通过了唯一性与
+/// 完整性判据（见 [`crate::solve::Outcome::resolved`]），规划阶段只做编码可行性检查。
+pub fn plan(img: &ElfImage, sites: &[BrSite], resolved: &BTreeMap<u64, u64>) -> PatchPlan {
     let mut plan = PatchPlan::default();
 
     for site in sites {
-        let Some(targets) = resolved.get(&site.br) else {
+        let Some(&target) = resolved.get(&site.br) else {
             continue;
         };
-        if targets.len() != 1 {
-            plan.refusals.push((
-                site.br,
-                Refusal::Unresolved {
-                    at: site.br,
-                    candidates: targets.len(),
-                },
-            ));
-            continue;
-        }
-        let target = *targets.iter().next().expect("len == 1");
 
         if !is_instruction_address(img, target) {
             plan.refusals
@@ -145,8 +135,7 @@ mod tests {
     #[test]
     fn patches_br_into_b() {
         let im = img(&[0xD61F_0020, 0x0000_0000]);
-        let mut resolved = BTreeMap::new();
-        resolved.insert(0x1000u64, BTreeSet::from([0x1004u64]));
+        let resolved = BTreeMap::from([(0x1000u64, 0x1004u64)]);
         let plan = plan(&im, &[site(0x1000)], &resolved);
         assert_eq!(plan.patches.len(), 1);
         let out = apply(&im, &plan).unwrap();
@@ -155,21 +144,10 @@ mod tests {
     }
 
     #[test]
-    fn multiple_candidates_are_refused() {
-        let im = img(&[0xD61F_0020]);
-        let mut resolved = BTreeMap::new();
-        resolved.insert(0x1000u64, BTreeSet::from([0x1004u64, 0x1008u64]));
-        let plan = plan(&im, &[site(0x1000)], &resolved);
-        assert!(plan.patches.is_empty());
-        assert_eq!(plan.refusals.len(), 1);
-    }
-
-    #[test]
     fn out_of_range_is_refused() {
         let im = img(&[0xD61F_0020]);
-        let mut resolved = BTreeMap::new();
         // 段只有 8 字节，0x10000000 不在可执行段内
-        resolved.insert(0x1000u64, BTreeSet::from([0x1000_0000u64]));
+        let resolved = BTreeMap::from([(0x1000u64, 0x1000_0000u64)]);
         let plan = plan(&im, &[site(0x1000)], &resolved);
         assert!(plan.patches.is_empty());
         assert!(matches!(plan.refusals[0].1, Refusal::BadTarget { .. }));
@@ -178,8 +156,7 @@ mod tests {
     #[test]
     fn applies_only_at_the_patch_site() {
         let im = img(&[0xD61F_0020, 0x1234_5678]);
-        let mut resolved = BTreeMap::new();
-        resolved.insert(0x1000u64, BTreeSet::from([0x1004u64]));
+        let resolved = BTreeMap::from([(0x1000u64, 0x1004u64)]);
         let out = apply(&im, &plan(&im, &[site(0x1000)], &resolved)).unwrap();
         assert_eq!(&out[0x104..0x108], &0x1234_5678u32.to_le_bytes());
         // 原镜像未变（仍是 0xD61F0020）

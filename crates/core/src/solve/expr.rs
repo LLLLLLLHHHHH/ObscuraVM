@@ -61,6 +61,38 @@ impl Value {
         }
     }
 
+    /// 只保留低 `bits` 位（零扩展到 64 位）。
+    pub fn zext(self, bits: u32) -> Value {
+        if bits >= 64 {
+            self
+        } else {
+            Value::binop(Op::And, self, Value::Known(mask(bits)))
+        }
+    }
+
+    /// 把低 `bits` 位按符号扩展到 64 位。
+    pub fn sext(self, bits: u32) -> Value {
+        if bits >= 64 {
+            return self;
+        }
+        let shift = Value::Known(64 - bits as u64);
+        Value::binop(Op::Asr, Value::binop(Op::Lsl, self, shift.clone()), shift)
+    }
+
+    /// 按位取反。
+    pub fn not(self) -> Value {
+        Value::binop(Op::Xor, self, Value::Known(u64::MAX))
+    }
+
+    /// 按指令宽度收口：32 位形式的结果零扩展到 64 位。
+    pub fn width(self, sf: bool) -> Value {
+        if sf {
+            self
+        } else {
+            self.zext(32)
+        }
+    }
+
     /// 构造二元运算，带代数化简。
     pub fn binop(op: Op, a: Value, b: Value) -> Value {
         // 常量折叠
@@ -107,6 +139,18 @@ impl Value {
                 if a == b {
                     return a;
                 }
+                if b == Value::Known(u64::MAX) {
+                    return a;
+                }
+                if a == Value::Known(u64::MAX) {
+                    return b;
+                }
+                // (x & m1) & m2 = x & (m1 & m2)：宽度收口会反复套掩码，不合并就白白吃掉深度
+                if let (Value::Op(Op::And, inner, m1), Value::Known(m2)) = (&a, &b) {
+                    if let Value::Known(m1) = **m1 {
+                        return Value::binop(Op::And, (**inner).clone(), Value::Known(m1 & m2));
+                    }
+                }
             }
             Op::Or => {
                 if is_zero(&a) {
@@ -141,6 +185,15 @@ impl Value {
     }
 }
 
+/// 低 `bits` 位全 1 的掩码。
+pub fn mask(bits: u32) -> u64 {
+    if bits >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << bits) - 1
+    }
+}
+
 fn is_zero(v: &Value) -> bool {
     matches!(v, Value::Known(0))
 }
@@ -152,9 +205,9 @@ fn fold(op: Op, x: u64, y: u64) -> u64 {
         Op::And => x & y,
         Op::Or => x | y,
         Op::Xor => x ^ y,
-        Op::Lsl => x.wrapping_shl(y as u32),
-        Op::Lsr => x.wrapping_shr(y as u32),
-        Op::Asr => ((x as i64) >> (y as u32 & 63)) as u64,
+        Op::Lsl => if y >= 64 { 0 } else { x << y },
+        Op::Lsr => if y >= 64 { 0 } else { x >> y },
+        Op::Asr => ((x as i64) >> y.min(63)) as u64,
         Op::Ror => x.rotate_right(y as u32 & 63),
         Op::Mul => x.wrapping_mul(y),
     }
@@ -198,6 +251,25 @@ mod tests {
         let v = Value::binop(Op::Xor, Value::sym(1), Value::sym(2));
         assert_eq!(v.get(), None);
         assert!(matches!(v, Value::Op(Op::Xor, _, _)));
+    }
+
+    #[test]
+    fn width_helpers() {
+        assert_eq!(Value::Known(0xFFFF_FFFF_8000_0001).zext(32).get(), Some(0x8000_0001));
+        assert_eq!(Value::Known(0x8000_0001).sext(32).get(), Some(0xFFFF_FFFF_8000_0001));
+        assert_eq!(Value::Known(0x7F).sext(8).get(), Some(0x7F));
+        assert_eq!(Value::Known(0).not().get(), Some(u64::MAX));
+        // 反复收口不增加深度
+        let once = Value::sym(1).zext(32);
+        assert_eq!(once.clone().zext(32), once);
+        assert_eq!(Value::sym(1).zext(32).zext(8), Value::sym(1).zext(8));
+    }
+
+    #[test]
+    fn shifts_past_the_register_width() {
+        assert_eq!(Value::binop(Op::Lsl, Value::Known(1), Value::Known(64)).get(), Some(0));
+        assert_eq!(Value::binop(Op::Lsr, Value::Known(u64::MAX), Value::Known(64)).get(), Some(0));
+        assert_eq!(Value::binop(Op::Asr, Value::Known(1 << 63), Value::Known(70)).get(), Some(u64::MAX));
     }
 
     #[test]

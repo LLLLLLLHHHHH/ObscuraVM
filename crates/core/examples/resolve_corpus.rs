@@ -20,7 +20,7 @@ fn main() {
                 match site.func_start { Some(f) => f, None => { still.push(site); continue } }
             } else { site.block_start };
             let out = run(&img, entry, Budget { max_steps, ..Default::default() });
-            match out.target_of(site.br) {
+            match out.candidates(site.br) {
                 Some(t) => { resolved.insert(site.br, t.iter().copied().collect()); }
                 None => still.push(site),
             }
@@ -34,7 +34,7 @@ fn main() {
         let entry = site.func_start.unwrap_or(site.block_start);
         let out = run(&img, entry, Budget { max_steps: 150, ..Default::default() });
         let ret = matches!(out.stops.last(), Some((_, StopReason::Return)));
-        if ret || out.exhausted {
+        if ret || out.is_truncated() {
             deep_candidates.push(site);
         }
     }
@@ -42,7 +42,7 @@ fn main() {
     for site in deep_candidates {
         for entry in [site.block_start, site.func_start.unwrap_or(site.block_start)] {
             let out = run(&img, entry, Budget { max_steps: 400, max_states: 64 });
-            if let Some(t) = out.target_of(site.br) {
+            if let Some(t) = out.candidates(site.br) {
                 resolved.insert(site.br, t.iter().copied().collect());
                 break;
             }

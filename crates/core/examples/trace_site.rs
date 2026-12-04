@@ -1,6 +1,7 @@
 use obscuravm_core::flow::{br_sites, DetectOptions};
 use obscuravm_core::image::{ElfImage, VAddr};
 use obscuravm_core::isa;
+use obscuravm_core::isa::sem::Reg;
 use obscuravm_core::solve::mem::{Memory, STACK_BASE};
 use obscuravm_core::solve::{step, Budget, Control, Regs, Value};
 
@@ -23,8 +24,8 @@ fn main() {
 
     let mut regs = Regs::default();
     regs.sp = Value::Known(STACK_BASE);
-    regs.set_rd(29, Value::Known(STACK_BASE));
-    let mut mem = Memory::new(&img);
+    regs.set(Reg::X(29), Value::Known(STACK_BASE));
+    let mut mem = Memory::default();
     let mut pc = std::env::args().nth(3).map(|x| u64::from_str_radix(x.trim_start_matches("0x"),16).unwrap()).unwrap_or(s.block_start);
     for _ in 0..60 {
         let b = img.read(VAddr(pc), 4).unwrap();
@@ -42,7 +43,6 @@ fn main() {
             Control::Next => pc += 4,
             Control::Jump(t) => { println!("  -> 跳转 {t:#x}（出块，停止跟踪）"); break }
             Control::Cond { .. } => { println!("  -> 条件分支（出块）"); break }
-            Control::Call(_) => { println!("  -> 调用"); break }
             Control::Stop(r) => { println!("  -> 停止 {r:?}"); break }
         }
         if pc == s.br + 4 { break }

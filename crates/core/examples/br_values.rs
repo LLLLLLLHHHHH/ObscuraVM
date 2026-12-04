@@ -16,7 +16,7 @@ fn main() {
     for s in &sites {
         let entry = s.func_start.unwrap_or(s.block_start);
         let out = run(&img, entry, Budget { max_steps: 150, ..Default::default() });
-        if out.target_of(s.br).is_some() {
+        if out.candidates(s.br).is_some() {
             resolved += 1;
             continue;
         }

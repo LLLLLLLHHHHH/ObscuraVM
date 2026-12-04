@@ -34,7 +34,7 @@ fn main() {
                 site.block_start
             };
             let out = run(&img, entry, Budget { max_steps, ..Default::default() });
-            if let Some(t) = out.target_of(site.br) {
+            if let Some(t) = out.candidates(site.br) {
                 resolved.insert(site.br, t.clone());
             }
         }

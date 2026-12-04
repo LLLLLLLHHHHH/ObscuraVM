@@ -47,7 +47,7 @@ fn main() {
                 s.block_start
             };
             let out = run(&img, entry, Budget { max_steps: steps, max_states: states });
-            if out.target_of(s.br).is_some() {
+            if out.candidates(s.br).is_some() {
                 resolved.insert(s.br);
             }
         }
@@ -71,7 +71,7 @@ fn main() {
         let (reason, at) = match out.stops.last() {
             Some((at, r)) => (format!("{r:?}"), *at),
             None => (
-                if out.exhausted { "Budget".to_string() } else { "NoStop".to_string() },
+                if out.is_truncated() { "Budget".to_string() } else { "NoStop".to_string() },
                 *br,
             ),
         };
