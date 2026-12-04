@@ -4,9 +4,10 @@
 //! 这足以覆盖 CFF 派发器（目标由常量算出），又不引入表达式爆炸。
 //!
 //! 追踪从一个入口出发，跟随直接跳转（含已解出的 `BR` 目标）、按已知标志走条件分支；
-//! 直接调用不跟进（`step` 已按调用约定清调用者寄存器）。收集每个 `BR` 的目标。一个站点
-//! 只有在**所有到达它的路径都算出同一个目标、且探索完整**时才算解出——判据在
-//! [`Outcome::resolved`]，不在收集时。
+//! 直接调用默认不跟进（`step` 已按调用约定清调用者寄存器），deep 档可用
+//! [`run_following_calls`] 跟一层。收集每个 `BR` 的目标。一个站点只有在**所有到达它的
+//! 路径都算出同一个目标、且探索完整**时才算解出——判据在 [`Outcome::resolved`]，不在
+//! 收集时。
 
 pub mod exec;
 pub mod expr;
@@ -99,9 +100,27 @@ struct Path {
     memory: Memory,
     /// 本路径已访问的地址，用来断掉循环
     seen: BTreeSet<u64>,
+    /// 跟进调用时的返回地址栈（不跟进时恒空）
+    stack: Vec<u64>,
 }
 
+/// 跟进直接调用时的最大嵌套深度（与备份实现的预算同口径）。
+const MAX_CALL_DEPTH: usize = 2;
+
+/// 追踪：**不**跟进调用（默认口径）。
 pub fn run(img: &ElfImage, entry: u64, budget: Budget) -> Outcome {
+    run_impl(img, entry, budget, false)
+}
+
+/// 追踪：跟进直接调用（`bl`，最多 [`MAX_CALL_DEPTH`] 层），供 deep 档补解。
+///
+/// 跟进能拿到被调函数写下的内存（栈槽、全局），这是只顺序执行时看不到的；
+/// 代价是一条路径的步数会分给被调函数，所以只在常规阶梯解不出时才用。
+pub fn run_following_calls(img: &ElfImage, entry: u64, budget: Budget) -> Outcome {
+    run_impl(img, entry, budget, true)
+}
+
+fn run_impl(img: &ElfImage, entry: u64, budget: Budget, follow_calls: bool) -> Outcome {
     let mut out = Outcome::default();
 
     let mut regs = Regs::default();
@@ -114,6 +133,7 @@ pub fn run(img: &ElfImage, entry: u64, budget: Budget) -> Outcome {
         regs,
         memory: Memory::default(),
         seen: BTreeSet::new(),
+        stack: Vec::new(),
     }];
 
     while let Some(mut path) = work.pop() {
@@ -152,10 +172,25 @@ pub fn run(img: &ElfImage, entry: u64, budget: Budget) -> Outcome {
             path_steps += 1;
 
             match control {
-                // 直接/间接调用不跟进：`step` 已按调用约定清掉调用者保存的寄存器，
+                // 直接/间接调用默认不跟进：`step` 已按调用约定清掉调用者保存的寄存器，
                 // 继续顺序执行即可。跟进被调函数会在小预算下吃光步数、反而解不到本块的
                 // 目标——派发器的目标寄存器通常是被调者保存的或调用后重算的。
-                Control::Next => path.pc = pc + 4,
+                // 只有 deep 档（`run_following_calls`）才跟进 `bl`，用来补被调函数写下的
+                // 内存给目标寄存器定值的站点。
+                Control::Next => {
+                    if follow_calls && ins.family == Family::Bl {
+                        if let Some(t) = ins.target {
+                            if path.stack.len() < MAX_CALL_DEPTH
+                                && is_instruction_address(img, t.0)
+                            {
+                                path.stack.push(pc + 4);
+                                path.pc = t.0;
+                                continue;
+                            }
+                        }
+                    }
+                    path.pc = pc + 4;
+                }
                 Control::Jump(t) => {
                     if !is_instruction_address(img, t) {
                         out.stops.push((pc, StopReason::InvalidTarget));
@@ -180,14 +215,19 @@ pub fn run(img: &ElfImage, entry: u64, budget: Budget) -> Outcome {
                             regs: path.regs.clone(),
                             memory: path.memory.clone(),
                             seen: path.seen.clone(),
+                            stack: path.stack.clone(),
                         });
                         path.pc = pc + 4;
                     }
                 },
-                Control::Stop(StopReason::Return) => {
-                    out.stops.push((pc, StopReason::Return));
-                    break;
-                }
+                // 跟随调用时，RET 回到调用点；没跟进过调用则和以前一样收束。
+                Control::Stop(StopReason::Return) => match path.stack.pop() {
+                    Some(ret) => path.pc = ret,
+                    None => {
+                        out.stops.push((pc, StopReason::Return));
+                        break;
+                    }
+                },
                 Control::Stop(StopReason::IndirectUnknown) => {
                     out.reached_unknown.insert(pc);
                     out.stops.push((pc, StopReason::IndirectUnknown));
@@ -274,6 +314,34 @@ mod tests {
         let out = run(&im, BASE, Budget::default());
         assert_eq!(out.resolved(BASE + 4), Some(BASE + 0x10));
         assert_eq!(out.resolved(BASE + 0x14), Some(BASE + 0x20));
+    }
+
+    #[test]
+    fn following_calls_recovers_sites_behind_a_callee() {
+        // 0x1000: bl 0x1020 ; 0x1004: nop ; 0x1008: ret
+        // 0x1020: movz x1, #0x1030 ; 0x1024: br x1 -> 0x1030
+        // 只顺序执行时在 0x1008 的 RET 就收束，看不到被调函数里的派发器；
+        // 跟进调用才解得到 0x1024。
+        let im = image(&[
+            0x9400_0008, // 0x1000 bl 0x1020
+            0xD503_201F, // 0x1004 nop
+            0xD65F_03C0, // 0x1008 ret
+            0xD503_201F, // 0x100c nop
+            0xD503_201F, // 0x1010 nop
+            0xD503_201F, // 0x1014 nop
+            0xD503_201F, // 0x1018 nop
+            0xD503_201F, // 0x101c nop
+            0xD282_0601, // 0x1020 movz x1, #0x1030
+            0xD61F_0020, // 0x1024 br x1
+            0xD503_201F, // 0x1028 nop
+            0xD503_201F, // 0x102c nop
+            0xD503_201F, // 0x1030 nop
+        ]);
+        let off = run(&im, BASE, Budget::default());
+        assert_eq!(off.resolved(BASE + 0x24), None);
+
+        let on = run_following_calls(&im, BASE, Budget::default());
+        assert_eq!(on.resolved(BASE + 0x24), Some(BASE + 0x30));
     }
 
     #[test]
